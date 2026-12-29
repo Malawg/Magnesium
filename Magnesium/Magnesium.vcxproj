@@ -181,6 +181,8 @@
     <ClInclude Include="Erbium\Public\Finders.h" />
     <ClInclude Include="Erbium\Public\AutoHosting.h" />
     <ClInclude Include="Erbium\Public\ArenaTelemetry.h" />
+    <ClInclude Include="Erbium\Public\QuestReporter.h" />
+    <ClInclude Include="Erbium\Public\QuestCondition.h" />
     <ClInclude Include="Erbium\Private\ArenaTelemetryPolicy.h" />
     <ClInclude Include="Erbium\Private\ArenaTelemetryWire.h" />
     <ClInclude Include="Erbium\Public\AssetHotfixBaselineSampler.h" />
@@ -257,6 +259,7 @@
     <ClCompile Include="Erbium\Plugins\CrashReporter\Private\CrashReporter.cpp" />
     <ClCompile Include="Erbium\Private\AutoHosting.cpp" />
     <ClCompile Include="Erbium\Private\ArenaTelemetry.cpp" />
+    <ClCompile Include="Erbium\Private\QuestReporter.cpp" />
     <ClCompile Include="Erbium\Private\dllmain.cpp" />
     <ClCompile Include="Erbium\Private\Events.cpp" />
     <ClCompile Include="Erbium\Private\AssetHotfixBaselineSampler.cpp" />

@@ -64,6 +64,7 @@ class UFortItemDefinition : public UObject
 public:
     UCLASS_COMMON_MEMBERS(UFortItemDefinition);
 
+    DEFINE_PROP(GameplayTags, FGameplayTagContainer);
     DEFINE_BITFIELD_PROP(bForceIntoOverflow);
     DEFINE_PROP(MinLevel, int32);
     DEFINE_PROP(MaxLevel, int32);

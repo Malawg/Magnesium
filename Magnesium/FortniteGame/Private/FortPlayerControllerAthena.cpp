@@ -8185,7 +8185,10 @@ void AFortPlayerControllerAthena::ServerPlayEmoteItem_(UObject* Context, FFrame&
     else
     {
         ClearPendingMovingEmoteState(PlayerController->MyFortPawn);
+        return;
     }
+
+    UFortQuestManager::SendEmote(PlayerController, Asset);
 }
 
 void AFortPlayerControllerAthena::PlayEmoteInternal(AFortPlayerControllerAthena* PC, UObject* Asset)
@@ -13363,6 +13366,9 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
         GameMode, GameState, PlayerController, PlayerState, bConfirmedStormDeath);
     ConfigureLegacyDirectRespawnDeathReport(GameMode, GameState, PlayerController, PlayerState,
         DeathReport, bRespawnAllowed);
+
+    if (!bRespawnAllowed)
+        UFortQuestManager::SaveProgress(PlayerController);
 
     if (VersionInfo.FortniteVersion > 1.8 || VersionInfo.EngineVersion >= 4.19)
     {

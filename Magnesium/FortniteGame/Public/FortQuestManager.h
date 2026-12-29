@@ -2,6 +2,7 @@
 #include "../../pch.h"
 #include "GameplayTagContainer.h"
 #include "FortInventory.h"
+#include "BuildingFoundation.h"
 
 struct FFortQuestObjectiveStatXPTableRow
 {
@@ -43,6 +44,11 @@ public:
     DEFINE_ENUM_PROP(Visit);
     DEFINE_ENUM_PROP(Build);
     DEFINE_ENUM_PROP(Collect);
+    DEFINE_ENUM_PROP(Heal);
+    DEFINE_ENUM_PROP(Custom);
+    DEFINE_ENUM_PROP(AthenaRank);
+    DEFINE_ENUM_PROP(AthenaOutlive);
+    DEFINE_ENUM_PROP(Destroy);
 };
 
 class IGameplayTagAssetInterface : public IInterface
@@ -146,6 +152,7 @@ public:
     DEFINE_PROP(Objectives, TArray<FFortMcpQuestObjectiveInfo>);
     DEFINE_BITFIELD_PROP(bAthenaUpdateObjectiveOncePerMatch);
     DEFINE_BITFIELD_PROP(bAthenaMustCompleteInSingleMatch);
+    DEFINE_PROP(ObjectiveCompletionCount, int32);
 };
 
 class UFortQuestObjectiveInfo : public UObject
@@ -168,6 +175,16 @@ public:
 
     DEFINE_FUNC(HasCompletedQuest, bool);
     DEFINE_FUNC(HasCompletedObjectiveWithName, bool);
+};
+
+// The map's list of buildings.
+
+class AFortWorldSettings : public AActor
+{
+public:
+    UCLASS_COMMON_MEMBERS(AFortWorldSettings);
+
+    DEFINE_PROP(BuildingFoundationStreamingData, TArray<FBuildingFoundationStreamingData>);
 };
 
 class UFortQuestManagerComponent_Athena : public UObject
@@ -205,6 +222,19 @@ public:
         FGameplayTagContainer TargetTags = FGameplayTagContainer(),
         FGameplayTagContainer AdditionalSourceTags = FGameplayTagContainer(),
         bool* QuestActive = nullptr, bool* QuestCompleted = nullptr);
+
+    // Progress is only saved once the player has played the match out, by dying for good or winning.
+    static void SaveProgress(class AFortPlayerControllerAthena* PlayerController);
+    static void TickProgress(class UWorld* World, class UNetDriver* Driver);
+
+    // Hitting the weak spot of something while harvesting.
+    static void SendWeakPointHit(class AFortPlayerControllerAthena* PlayerController, UObject* TargetObject);
+    // Damaging something. TickProgress looks a moment later whether that destroyed it.
+    static void WatchDamaged(class AFortPlayerControllerAthena* PlayerController, class ABuildingSMActor* Building);
+    // Dancing or spraying, which some challenges want at a certain place.
+    static void SendEmote(class AFortPlayerControllerAthena* PlayerController, UObject* Emote);
+    // Whether the map says what its places are called. Then TickProgress takes care of visits.
+    static bool KnowsPlaces();
 
     InitPostLoadHooks;
 };

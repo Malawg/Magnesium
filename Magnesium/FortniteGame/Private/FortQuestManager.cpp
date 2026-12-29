@@ -2,6 +2,17 @@
 #include "../Public/FortQuestManager.h"
 #include "../Public/FortGameMode.h"
 #include "../Public/FortPlayerControllerAthena.h"
+#include "../Public/SeasonMissions.h"
+#include "../Public/BuildingSMActor.h"
+#include "../../Engine/Public/NetDriver.h"
+#include "../../Erbium/Public/GUI.h"
+#include "../../Erbium/Public/QuestCondition.h"
+#include "../../Erbium/Public/QuestReporter.h"
+#include "../../Erbium/Support/Public/FaultGuard.h"
+#include <cmath>
+#include <algorithm>
+#include <bitset>
+#include <memory>
 #include <unordered_set>
 
 namespace
@@ -44,155 +55,809 @@ namespace
 
         return true;
     }
+
+    // Empty for bots, which have no connection.
+    std::string GetQuestPlayerName(AFortPlayerControllerAthena* PlayerController)
+    {
+        auto World = UWorld::GetWorld();
+        auto Driver = World ? (UNetDriver*)World->NetDriver : nullptr;
+        if (!Driver)
+            return {};
+
+        for (auto& Connection : Driver->ClientConnections)
+        {
+            if (Connection && Connection->PlayerController == PlayerController)
+                return GUI::GetPlayerNameGameThread(PlayerController->PlayerState, Connection);
+        }
+
+        return {};
+    }
+
+    bool IsObjectiveFinished(UFortQuestObjectiveInfo* Objective)
+    {
+        return IsLiveQuestObject(Objective) && Objective->AchievedCount >= Objective->RequiredCount;
+    }
+
+    // Some quests need only a few of their objectives, such as visiting 3 out of 10 places.
+    int GetNeededObjectives(UFortQuestItem* Quest)
+    {
+        const int Total = Quest->Objectives.Num();
+        auto QuestDefinition = Quest->ItemDefinition;
+        return QuestDefinition->HasObjectiveCompletionCount() && QuestDefinition->ObjectiveCompletionCount > 0
+            ? (std::min)(Total, (int)QuestDefinition->ObjectiveCompletionCount) : Total;
+    }
+
+    bool IsQuestFinished(UFortQuestItem* Quest)
+    {
+        if (Quest->HasCompletedQuest())
+            return true;
+
+        int Finished = 0;
+        for (auto& Objective : Quest->Objectives)
+            Finished += IsObjectiveFinished(Objective);
+        return Finished > 0 && Finished >= GetNeededObjectives(Quest);
+    }
+
+    // Prestige challenges count once all standard ones of their mission are finished. The backend saves a match
+    // when it is over, so a set that is finished during a match opens the next one after it.
+    // Empty until the player's challenges have arrived.
+    std::unordered_map<UFortQuestManager*, std::unordered_set<std::string>> GLockedQuests;
+
+    std::string GetQuestName(UFortQuestItemDefinition* QuestDefinition)
+    {
+        std::string Name = QuestDefinition->Name.ToString().c_str();
+        std::transform(Name.begin(), Name.end(), Name.begin(), [](unsigned char Letter) { return (char)std::tolower(Letter); });
+        return Name;
+    }
+
+    void FindLockedQuests(UFortQuestManager* QuestManager)
+    {
+        if (QuestManager->CurrentQuests.Num() <= 0 || GLockedQuests.contains(QuestManager))
+            return;
+
+        std::unordered_set<std::string> Unfinished;
+        for (auto Quest : QuestManager->CurrentQuests)
+        {
+            if (IsLiveQuestObject(Quest) && IsLiveQuestObject(Quest->ItemDefinition) && !IsQuestFinished(Quest))
+                Unfinished.insert(GetQuestName(Quest->ItemDefinition));
+        }
+
+        auto& Locked = GLockedQuests[QuestManager];
+        for (const auto& Mission : GSeasonMissions)
+        {
+            if (std::any_of(Mission.Standard.begin(), Mission.Standard.end(),
+                [&](const char* Name) { return Unfinished.contains(Name); }))
+                Locked.insert(Mission.Prestige.begin(), Mission.Prestige.end());
+        }
+    }
+
+    bool IsQuestLocked(UFortQuestManager* QuestManager, UFortQuestItemDefinition* QuestDefinition)
+    {
+        const auto Found = GLockedQuests.find(QuestManager);
+        return Found != GLockedQuests.end() && !Found->second.empty() &&
+            Found->second.contains(GetQuestName(QuestDefinition));
+    }
+
+    // How often a challenge got further, to tell in the log whether an event was of use.
+    int GProgressCount = 0;
+
+    // A row of a challenge table without searching the whole table every time, which has thousands of rows.
+    // Only the row's place is kept, and it is checked again, because hotfixes can change the table.
+    FFortQuestObjectiveStatTableRow* FindStatRow(const FDataTableRowHandle& Handle)
+    {
+        static std::unordered_map<UDataTable*, std::unordered_map<uint64, int32>> Places;
+
+        if (!Handle.DataTable || !Handle.RowName.IsValid())
+            return nullptr;
+
+        auto& Rows = Handle.DataTable->RowMap;
+        const auto IsRow = [&](int32 Index)
+            {
+                return Index >= 0 && Index < Rows.NumAllocated() && Rows.IsValidIndex(Index) &&
+                    Rows.Elements[Index].Key() == Handle.RowName;
+            };
+
+        const uint64 NameKey = ((uint64)(uint32)Handle.RowName.ComparisonIndex << 32) |
+            (VersionInfo.FortniteVersion >= 20.00 ? 0u : (uint32)Handle.RowName.Number);
+        auto& Place = Places[Handle.DataTable].try_emplace(NameKey, -1).first->second;
+        if (!IsRow(Place))
+        {
+            Place = -1;
+            for (int32 Index = 0; Index < Rows.NumAllocated(); Index++)
+            {
+                if (IsRow(Index))
+                {
+                    Place = Index;
+                    break;
+                }
+            }
+        }
+
+        return Place < 0 ? nullptr : (FFortQuestObjectiveStatTableRow*)Rows.Elements[Place].Value();
+    }
+
+    // Whether a challenge can react to a kind of event at all. Most can't, and the full check of a
+    // challenge is slow: with a few hundred of them, every hit or pickup held up the server.
+    bool CanUseStatEvent(UFortQuestItemDefinition* QuestDefinition, long long StatEvent)
+    {
+        struct FEvents
+        {
+            FName Quest;
+            std::bitset<256> Types;
+        };
+        static std::unordered_map<UFortQuestItemDefinition*, FEvents> Known;
+
+        if (StatEvent < 0 || StatEvent > 255)
+            return true;
+
+        const auto Found = Known.find(QuestDefinition);
+        if (Found != Known.end() && Found->second.Quest == QuestDefinition->Name)
+            return Found->second.Types.test((size_t)StatEvent);
+
+        if (!IsLiveQuestObject(QuestDefinition))
+            return false;
+
+        FEvents Events{ QuestDefinition->Name };
+        for (int i = 0; i < QuestDefinition->Objectives.Num(); i++)
+        {
+            auto& Objective = QuestDefinition->Objectives.Get(i, FFortMcpQuestObjectiveInfo::Size());
+
+            if (Objective.ObjectiveStatHandle.RowName.IsValid() &&
+                IsLiveQuestObject(Objective.ObjectiveStatHandle.DataTable))
+            {
+                const auto Row = FindStatRow(Objective.ObjectiveStatHandle);
+                if (!Row)
+                    return true; // may still be added by a hotfix, so don't remember it
+
+                Events.Types.set(Row->Type);
+            }
+            else if (FFortMcpQuestObjectiveInfo::HasInlineObjectiveStats())
+            {
+                for (int j = 0; j < Objective.InlineObjectiveStats.Num(); j++)
+                    Events.Types.set(Objective.InlineObjectiveStats.Get(j, FFortQuestObjectiveStat::Size()).Type);
+            }
+        }
+
+        const bool bCanUse = Events.Types.test((size_t)StatEvent);
+        Known.insert_or_assign(QuestDefinition, Events);
+        return bCanUse;
+    }
+
+    FGameplayTag MakeTag(const wchar_t* Name)
+    {
+        return FGameplayTag(FName(Name));
+    }
+
+    // The game's own list of named places never loads on a server made from the player's files, because
+    // those don't say where the places are. But the map also lists its buildings, each with its
+    // position and the places it is in. So a player is where the nearest building is.
+    struct FPlaceTag
+    {
+        FGameplayTag Tag;
+        bool bBiome = false;
+        double MaxDistance = 0; // from the building
+    };
+
+    struct FBuildingSpot
+    {
+        double X = 0, Y = 0;
+        std::vector<FPlaceTag> Places; // empty between places
+    };
+
+    std::vector<FBuildingSpot> GSpots;
+    const UWorld* GSpotsWorld = nullptr;
+
+    void ReadSpots(UWorld* World)
+    {
+        GSpots.clear();
+        GSpotsWorld = World;
+
+        auto Settings = World && World->PersistentLevel && World->PersistentLevel->HasWorldSettings()
+            ? World->PersistentLevel->WorldSettings : nullptr;
+        auto FortSettings = IsLiveQuestObject(Settings) ? Settings->Cast<AFortWorldSettings>() : nullptr;
+        if (!FortSettings || !FortSettings->HasBuildingFoundationStreamingData() ||
+            !FBuildingFoundationStreamingData::HasFoundationLocation() ||
+            !FBuildingFoundationStreamingData::HasGameplayTags())
+            return;
+
+        int Named = 0;
+        auto& Buildings = FortSettings->BuildingFoundationStreamingData;
+        for (int32 i = 0; i < Buildings.Num(); i++)
+        {
+            auto& Building = Buildings.Get(i, FBuildingFoundationStreamingData::Size());
+            const FVector Location = Building.FoundationLocation;
+            auto& Tags = Building.GameplayTags;
+
+            FBuildingSpot Spot{ (double)Location.X, (double)Location.Y };
+            for (int32 j = 0; j < Tags.GameplayTags.Num(); j++)
+            {
+                auto& Tag = Tags.GameplayTags.Get(j, FGameplayTag::Size());
+                const std::string Name = Tag.TagName.ToString().c_str();
+
+                // Named places are about 100 to 200 m wide, landmarks are smaller, and biomes have no gaps.
+                const bool bBiome = Name.find(".Biome.") != std::string::npos;
+                const double MaxDistance = bBiome ? 20000.0
+                    : Name.find(".POI.") != std::string::npos ? 7000.0 : 4000.0;
+                Spot.Places.push_back({ Tag, bBiome, MaxDistance });
+            }
+
+            Named += !Spot.Places.empty();
+            GSpots.push_back(std::move(Spot));
+        }
+
+        if (!Named)
+            GSpots.clear();
+
+        QuestReporter::Log("The map names the places of " + std::to_string(Named) + " of its " +
+            std::to_string(Buildings.Num()) + " buildings");
+    }
+
+    // Landmarks such as the telescopes aren't in that list, so they are found by what stands there. Where that
+    // was on the map of 10.40 is written down too, for props that the server doesn't have.
+    struct FLandmarkKind
+    {
+        const wchar_t* Tag; // with a number behind it if Count isn't 0
+        int Count;
+        double Radius;
+        std::vector<const wchar_t*> Props;
+        const char* Building = nullptr; // or a building, by part of its level's name
+        std::vector<const char*> Levels = {}; // only props in these levels, empty for all
+        std::vector<FVector> Positions = {}; // fixed places on the map
+        const char* PropName = nullptr; // only props with this in their own name
+    };
+
+    struct FLandmark
+    {
+        double X = 0, Y = 0, Z = 0, Radius = 0;
+        FGameplayTag Tag;
+    };
+
+    std::vector<FLandmark> GLandmarks;
+
+    const std::vector<FLandmarkKind>& GetLandmarkKinds()
+    {
+#define PROP_CLASS(Folder, Name) L"/Game/" Folder "/" Name "." Name "_C"
+        static const std::vector<FLandmarkKind> Kinds =
+        {
+            { L"Athena.Location.Quest.Telescope", 9, 1600,
+                { PROP_CLASS("Building/ActorBlueprints/Prop", "Shelters_Telescope01") }, nullptr, {},
+                { FVector(-44404, -55604, 7648),
+                  FVector(-50884, 38100, 5056),
+                  FVector(-28144, -80988, 8432),
+                  FVector(-8972, -39040, 2892),
+                  FVector(-40408, -23040, 4612),
+                  FVector(5416, -51228, 5552),
+                  FVector(36180, -18393, 6429) } },
+            { L"Athena.Location.Quest.Dance.Forbidden", 15, 2000,
+                { PROP_CLASS("Athena/Environments/Blueprints", "Prop_Sign_NoDancing") } },
+            { L"Athena.Location.Meta.GasStation", 10, 2500,
+                { PROP_CLASS("Athena/BuildingActors/Props/Building/ActorBlueprints/Containers", "Athena_Prop_Commerce_GasPump_03"),
+                  PROP_CLASS("Athena/BuildingActors/Props/Building/ActorBlueprints/Containers", "Athena_Prop_Commerce_GasPump_04") } },
+            // Southwest of Salty Springs (three next to each other), Shifty Shafts and the race track.
+            // The same one stands at a building in the snow, which the game doesn't count.
+            { L"Athena.Location.Meta.GraffitiBillboard", 3, 2200,
+                { PROP_CLASS("Building/ActorBlueprints/Prop", "IND_Billboard_02") }, nullptr,
+                { "Sublevel_X1Y2", "Athena_POI_Mine_001", "Athena_POI_RaceTrack_001" },
+                { FVector(-12800, -32000, 1152),
+                  FVector(1024, -65280, 1152),
+                  FVector(9472, 68096, 1536) } },
+            // Loot Lake, the snow and the jungle.
+            { L"Athena.Quests.Location.StoneHead", 0, 2000,
+                { PROP_CLASS("Building/ActorBlueprints/Prop", "Prop_HeadRock") }, nullptr, {},
+                { FVector(61952, -26624, -768),
+                  FVector(15650, -89243, 4055),
+                  FVector(92069, -26649, -1173),
+                  FVector(97000, -23200, -300),
+                  FVector(104473, -22656, 200) } },
+            { L"Athena.Quests.Location.GiantFace.Jungle", 0, 2000,
+                { PROP_CLASS("Building/ActorBlueprints/Prop", "Prop_HeadRock") }, nullptr,
+                { "Sublevel_X4Y2", "Sublevel_X4Y3" },
+                { FVector(92069, -26649, -1173),
+                  FVector(97000, -23200, -300),
+                  FVector(104473, -22656, 200) } },
+            // The cube in the desert.
+            { L"Athena.Location.Quest.Visit.Kevin.EntryMemorial", 0, 1500, {}, nullptr, {},
+                { FVector(-42196, 31618, 3080) } },
+            // The one in Loot Lake is in the lake's own map, next to the same sign as in the desert.
+            { L"Athena.Location.Quest.Visit.Kevin.ExitMemorial", 0, 1200,
+                { PROP_CLASS("Building/ActorBlueprints/Prop", "Prop_Sign_NatureSign_01") }, nullptr,
+                { "Athena_POI_Lake_004" }, { FVector(59387, -49133, -930) } },
+            // The middle of the eight trees, on the mountain south of Pleasant Park.
+            { L"Athena.Location.Quest.Hilltop.CircleofTrees", 0, 1500, {}, nullptr, {},
+                { FVector(56028, -89725, 11100) } },
+            { L"Athena.Location.Quest.Land.Bulleye", 3, 1800,
+                { PROP_CLASS("Athena/Items/QuestInteractables/BullsEye", "Athena_BullsEye"),
+                  PROP_CLASS("Athena/Items/QuestInteractables/BullsEye", "Athena_BullsEye_1"),
+                  PROP_CLASS("Athena/Items/QuestInteractables/BullsEye", "Athena_BullsEye_2"),
+                  PROP_CLASS("Athena/Items/QuestInteractables/BullsEye", "Athena_BullsEye_3") }, nullptr, {},
+                { FVector(20288, -95644, 852),
+                  FVector(-36688, -107332, 8160),
+                  FVector(-60960, 14700, 4572) } },
+            { L"Athena.Location.Quest.Visit.Generic.02", 0, 2000,
+                { PROP_CLASS("Athena/Items/QuestInteractables/BigPiano", "Prop_Quest_FullPiano") }, nullptr, {},
+                { FVector(41384, 91694, 2681) } },
+            { L"Athena.Location.Quest.GiantSeat", 0, 1200, {}, "Athena_3x3_PBW_Chair", {},
+                { FVector(-31744, -65024, 2304) } },
+            { L"Athena.Location.Quest.BatStatue", 0, 1000,
+                { PROP_CLASS("Building/ActorBlueprints/Transylvania/Props", "BP_TRV_GothicRuins_Statue_02") }, nullptr, {},
+                { FVector(111096, -118400, 2897),
+                  FVector(107776, -101632, 9224) } },
+            { L"Athena.Quests.Location.DJBooth", 0, 800,
+                { PROP_CLASS("Building/ActorBlueprints/Prop", "Stage_DJ_Booth") } },
+            // The pool of the motel on the floating island, and the island around it.
+            { L"Athena.Quests.Location.FloatingPool", 0, 1500,
+                { PROP_CLASS("Building/ActorBlueprints/Prop", "Recreation_Pool_DivingBoard01") }, nullptr,
+                { "LakeIsland_004" }, { FVector(-28447, 20223, 11904) } },
+            { L"Athena.Location.POI.Island", 0, 5000,
+                { PROP_CLASS("Building/ActorBlueprints/Prop", "Recreation_Pool_DivingBoard01") }, nullptr,
+                { "LakeIsland_004" }, { FVector(-28447, 20223, 11904) } },
+            // The windows are sprayed on. The same prop makes other graffiti, which has another name.
+            { L"Athena.Quests.Location.WindowedContainer", 0, 700,
+                { PROP_CLASS("Athena/Cosmetics/Sprays", "BP_Decal_SprayDecorator") }, nullptr, {},
+                { FVector(31248, -3740, 2072),
+                  FVector(51438, 42255, 2215),
+                  FVector(-46049, -41882, -621),
+                  FVector(58405, 31499, 2090),
+                  FVector(57630, 35627, 2860) },
+                "_Window" },
+            { L"Athena.Quests.Location.Dinosaurs", 0, 3000,
+                { PROP_CLASS("Building/ActorBlueprints/Arid/Props/Dinosaur_Park", "Prop_Dino_Brontosaurus_Athena"),
+                  PROP_CLASS("Building/ActorBlueprints/Arid/Props/Dinosaur_Park", "Prop_Dino_TRex_Athena"),
+                  PROP_CLASS("Building/ActorBlueprints/Arid/Props/Dinosaur_Park", "Prop_Dino_Triceratops_Athena") }, nullptr, {},
+                { FVector(-56840, 52900, 1146) } },
+            // Another head is on the floating island.
+            { L"Athena.Quests.Location.DurrrBurgerHead.Mountaintop", 0, 3000,
+                { PROP_CLASS("Building/ActorBlueprints/Prop", "Sign_Durrr_Big_Top") }, nullptr,
+                { "Sublevel_X4Y2" }, { FVector(89168, -59456, 3872) } },
+            { L"Athena.Location.POI.Meteor", 0, 5000, {}, "Athena_POI_Meteor_S10", {},
+                { FVector(15872, 7168, 9216) } },
+        };
+#undef PROP_CLASS
+        return Kinds;
+    }
+
+    bool IsInLevel(const AActor* Actor, const std::vector<const char*>& Levels)
+    {
+        if (Levels.empty())
+            return true;
+
+        // The level's own name is always PersistentLevel, the map around it has the name.
+        for (const UObject* Outer = Actor->Outer; Outer; Outer = Outer->Outer)
+        {
+            const std::string Name = Outer->Name.ToString().c_str();
+            for (const auto Level : Levels)
+            {
+                if (Name.find(Level) != std::string::npos)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    void ReadLandmarks(UWorld* World)
+    {
+        GLandmarks.clear();
+
+        std::string Found;
+        for (const auto& Kind : GetLandmarkKinds())
+        {
+            std::vector<FVector> Locations = Kind.Positions;
+            const auto AddAll = [&](const UClass* Class, const char* Building)
+                {
+                    if (!Class)
+                        return;
+
+                    // The game fills in a list that it is given. It doesn't return one.
+                    TArray<AActor*> Actors;
+                    Utils::GetAll(Class, Actors);
+                    for (int32 i = 0; i < Actors.Num(); i++)
+                    {
+                        auto Actor = Actors[i];
+                        if (!IsLiveQuestObject(Actor) || !IsInLevel(Actor, Kind.Levels))
+                            continue;
+                        if (Kind.PropName &&
+                            std::string(Actor->Name.ToString().c_str()).find(Kind.PropName) == std::string::npos)
+                            continue;
+
+                        if (Building)
+                        {
+                            bool bIsBuilding = false;
+                            auto Foundation = (ABuildingFoundation*)Actor;
+                            if (Foundation->HasAdditionalWorlds())
+                            {
+                                auto& Worlds = Foundation->AdditionalWorlds;
+                                for (int32 j = 0; j < Worlds.Num() && !bIsBuilding; j++)
+                                    bIsBuilding = std::string(Worlds.Get(j, FSoftObjectPtr::Size())
+                                        .ObjectID.AssetPathName.ToString().c_str()).find(Building) != std::string::npos;
+                            }
+                            if (!bIsBuilding)
+                                continue;
+                        }
+                        Locations.push_back(Actor->K2_GetActorLocation());
+                    }
+                    Actors.Free();
+                };
+
+            for (const auto Prop : Kind.Props)
+                AddAll(FindObject<UClass>(Prop), nullptr);
+            if (Kind.Building)
+                AddAll(ABuildingFoundation::StaticClass(), Kind.Building);
+
+            // The known ones first and the rest in order, so that a landmark keeps its number in the next match.
+            std::sort(Locations.begin() + Kind.Positions.size(), Locations.end(), [](const FVector& A, const FVector& B)
+                {
+                    return A.X != B.X ? A.X < B.X : A.Y < B.Y;
+                });
+
+            // Two pumps are still one gas station.
+            std::vector<FLandmark> Landmarks;
+            for (const auto& Location : Locations)
+            {
+                const bool bKnown = std::any_of(Landmarks.begin(), Landmarks.end(), [&](const FLandmark& Other)
+                    {
+                        return std::abs(Other.X - Location.X) < Kind.Radius &&
+                            std::abs(Other.Y - Location.Y) < Kind.Radius;
+                    });
+                if (bKnown)
+                    continue;
+
+                std::wstring TagName = Kind.Tag;
+                if (Kind.Count > 0)
+                {
+                    const int Number = (int)Landmarks.size() % Kind.Count + 1;
+                    TagName += (Number < 10 ? L".0" : L".") + std::to_wstring(Number);
+                }
+                Landmarks.push_back({ (double)Location.X, (double)Location.Y, (double)Location.Z,
+                    Kind.Radius, MakeTag(TagName.c_str()) });
+            }
+
+            const std::wstring Name = std::wstring(Kind.Tag).substr(std::wstring(Kind.Tag).rfind(L'.') + 1);
+            Found += (Found.empty() ? "" : ", ") + std::string(Name.begin(), Name.end()) + " " +
+                std::to_string(Landmarks.size());
+            GLandmarks.insert(GLandmarks.end(), Landmarks.begin(), Landmarks.end());
+        }
+
+        QuestReporter::Log("Landmarks found: " + Found);
+    }
+
+    std::vector<FGameplayTag> GetPlaces(AActor* Actor)
+    {
+        std::vector<FGameplayTag> Places;
+        if (GSpots.empty() || GSpotsWorld != UWorld::GetWorld() || !IsLiveQuestObject(Actor))
+            return Places;
+
+        const FVector Location = Actor->K2_GetActorLocation();
+        const FBuildingSpot* Nearest = nullptr;
+        double NearestSquared = 0;
+        for (const auto& Spot : GSpots)
+        {
+            const double X = Spot.X - Location.X, Y = Spot.Y - Location.Y;
+            const double Squared = X * X + Y * Y;
+            if (!Nearest || Squared < NearestSquared)
+            {
+                Nearest = &Spot;
+                NearestSquared = Squared;
+            }
+        }
+
+        bool bBiome = false;
+        if (Nearest)
+        {
+            for (const auto& Place : Nearest->Places)
+            {
+                if (NearestSquared > Place.MaxDistance * Place.MaxDistance)
+                    continue;
+
+                Places.push_back(Place.Tag);
+                bBiome |= Place.bBiome;
+            }
+        }
+
+        // The map only names the other ones.
+        static const auto GrasslandTag = MakeTag(L"Athena.Location.Biome.Grassland");
+        if (!bBiome)
+            Places.push_back(GrasslandTag);
+
+        for (const auto& Landmark : GLandmarks)
+        {
+            const bool bNear = std::abs(Landmark.X - Location.X) <= Landmark.Radius &&
+                std::abs(Landmark.Y - Location.Y) <= Landmark.Radius &&
+                std::abs(Landmark.Z - Location.Z) <= Landmark.Radius * 2;
+            const bool bKnown = std::any_of(Places.begin(), Places.end(),
+                [&](const FGameplayTag& Tag) { return Tag.TagName == Landmark.Tag.TagName; });
+            if (bNear && !bKnown)
+                Places.push_back(Landmark.Tag);
+        }
+        return Places;
+    }
+
+    bool IsInStorm(AFortPlayerPawnAthena* Pawn)
+    {
+        if (Pawn->HasbIsInAnyStorm() || Pawn->HasbIsOutsideSafeZone())
+            return (Pawn->HasbIsInAnyStorm() && Pawn->bIsInAnyStorm) ||
+                (Pawn->HasbIsOutsideSafeZone() && Pawn->bIsOutsideSafeZone);
+
+        return Pawn->HasbIsInsideSafeZone() && !Pawn->bIsInsideSafeZone;
+    }
+
+    AFortPlayerPawnAthena* GetPawn(AFortPlayerControllerAthena* PlayerController)
+    {
+        AActor* Pawn = PlayerController->MyFortPawn;
+        return IsLiveQuestObject(Pawn) ? Pawn->Cast<AFortPlayerPawnAthena>() : nullptr;
+    }
+
+    // Tags with memory of their own. A plain copy shares it with the original, which breaks when adding.
+    struct FOwnedTags
+    {
+        FGameplayTagContainer Tags{};
+
+        FOwnedTags() = default;
+        explicit FOwnedTags(const FGameplayTagContainer& Other) { Tags.AppendTags(Other); }
+        FOwnedTags(const FOwnedTags&) = delete;
+        FOwnedTags& operator=(const FOwnedTags&) = delete;
+
+        ~FOwnedTags()
+        {
+            if (Tags.GameplayTags.Num() > 0)
+                Tags.GameplayTags.Free();
+            if (Tags.ParentTags.Num() > 0)
+                Tags.ParentTags.Free();
+        }
+
+        void Add(const FGameplayTag& Tag)
+        {
+            if (!Tags.HasTag(Tag))
+                Tags.GameplayTags.Add(Tag, FGameplayTag::Size());
+        }
+
+        void AddPlaces(AActor* Actor)
+        {
+            for (const auto& Tag : GetPlaces(Actor))
+                Add(Tag);
+        }
+    };
+
+    // Some challenges need an outfit or a pickaxe, which the game knows by its tags.
+    void AddCosmetics(FOwnedTags& Tags, AFortPlayerControllerAthena* PlayerController)
+    {
+        if (!PlayerController->HasCosmeticLoadoutPC())
+            return;
+
+        const auto Add = [&](const UObject* Cosmetic)
+            {
+                auto Item = IsLiveQuestObject(Cosmetic) ? Cosmetic->Cast<UFortItemDefinition>() : nullptr;
+                if (Item && Item->HasGameplayTags())
+                    Tags.Tags.AppendTags(Item->GameplayTags);
+            };
+        Add(PlayerController->CosmeticLoadoutPC.Character);
+        Add(PlayerController->CosmeticLoadoutPC.Pickaxe);
+    }
+
+    // Time spent on challenges since the last frame, for the slow frames in NexusQuests.log.
+    double GChallengeMs = 0;
+    double GAccoladeMs = 0, GProgressMs = 0; // parts of it
+    int GChallengeEvents = 0;
+    int GChallengeDepth = 0;
+
+    double GetTimeMs()
+    {
+        LARGE_INTEGER Now{}, Frequency{};
+        QueryPerformanceCounter(&Now);
+        QueryPerformanceFrequency(&Frequency);
+        return (double)Now.QuadPart * 1000.0 / (double)Frequency.QuadPart;
+    }
+
+    struct FChallengeTimer
+    {
+        const double StartMs = GetTimeMs();
+
+        FChallengeTimer()
+        {
+            GChallengeDepth++;
+        }
+
+        ~FChallengeTimer()
+        {
+            // An event inside another one is already part of that one's time.
+            if (--GChallengeDepth == 0)
+            {
+                GChallengeMs += GetTimeMs() - StartMs;
+                GChallengeEvents++;
+            }
+        }
+    };
+
+    // The game only tells the player's own copy about progress, so without this it is gone after the match.
+    void ReportQuestProgress(AFortPlayerControllerAthena* PlayerController, UFortQuestItem* QuestItem,
+        UFortQuestObjectiveInfo* Objective, int Count, bool bQuestCompleted)
+    {
+        auto QuestDefinition = QuestItem->ItemDefinition;
+        const std::string PlayerName = GetQuestPlayerName(PlayerController);
+        if (PlayerName.empty())
+            return;
+
+        const std::string QuestName = QuestDefinition->Name.ToString().c_str();
+        const auto Report = [&](UFortQuestObjectiveInfo* Info, int Added)
+            {
+                QuestReporter::Report(PlayerName, QuestName, Info->BackendName.ToString().c_str(),
+                    Added, Info->RequiredCount);
+            };
+
+        if (!QuestDefinition->HasbAthenaMustCompleteInSingleMatch() ||
+            !QuestDefinition->bAthenaMustCompleteInSingleMatch)
+        {
+            Report(Objective, Count);
+            return;
+        }
+
+        // Has to be done in one match, so progress only counts once all of it is there.
+        if (!bQuestCompleted)
+            return;
+
+        for (auto& Info : QuestItem->Objectives)
+        {
+            if (IsObjectiveFinished(Info))
+                Report(Info, Info->RequiredCount);
+        }
+    }
 }
 
-struct FParseConditionResult
-{
-    bool bMatch;
-    size_t NextStart;
-};
+// Most players that were alive at once in this match, to know how many someone outlived.
+static int GMostAlive = 0;
 
-static FParseConditionResult ParseCondition(UEAllocatedString Condition,
-    const FGameplayTagContainer& TargetTags, const FGameplayTagContainer& SourceTags,
-    const FGameplayTagContainer& ContextTags)
+static AFortPlayerStateAthena* GetQuestPlayerState(const AActor* Controller)
 {
-    size_t CondTypeStart = -1, CondTypeEnd = -1, NextCond = -1;
+    auto PlayerController = IsLiveQuestObject(Controller) ? Controller->Cast<AFortPlayerControllerAthena>() : nullptr;
+    const UObject* PlayerState = PlayerController ? PlayerController->PlayerState : nullptr;
+    return IsLiveQuestObject(PlayerState) ? (AFortPlayerStateAthena*)PlayerState->Cast<AFortPlayerStateAthena>() : nullptr;
+}
 
-    for (auto& c : Condition)
-    {
-        if (CondTypeStart == -1)
+// Everyone who is still in the match, with the bots that play like a player, but without this one.
+static std::vector<AFortPlayerStateAthena*> GetOthersAlive(const AActor* PlayerController)
+{
+    std::vector<AFortPlayerStateAthena*> Alive;
+    auto GameMode = (AFortGameModeAthena*)UWorld::GetWorld()->AuthorityGameMode;
+    if (!IsLiveQuestObject(GameMode))
+        return Alive;
+
+    const auto Add = [&](const TArray<AActor*>& Controllers)
         {
-            bool ud = c == '>' || c == '<' || c == '=' || c == '&' || c == '|';
-            if (!ud && strncmp((char*)&c, "HasTag", 6) == 0)
+            for (int32 i = 0; i < Controllers.Num(); i++)
             {
-                CondTypeStart = __int64(&c - Condition.data());
-                CondTypeEnd = __int64(&c - Condition.data() + 6);
-                continue;
+                auto PlayerState = Controllers[i] != PlayerController ? GetQuestPlayerState(Controllers[i]) : nullptr;
+                if (PlayerState && std::find(Alive.begin(), Alive.end(), PlayerState) == Alive.end())
+                    Alive.push_back(PlayerState);
             }
-            else if (!ud && strncmp((char*)&c, "MissingTag", 10) == 0)
-            {
-                CondTypeStart = __int64(&c - Condition.data());
-                CondTypeEnd = __int64(&c - Condition.data() + 10);
-                continue;
-            }
-            else if (ud)
-                CondTypeStart = __int64(&c - Condition.data());
+        };
+    if (GameMode->HasAlivePlayers())
+        Add(GameMode->AlivePlayers);
+    if (GameMode->HasAliveBots())
+        Add(GameMode->AliveBots);
+    return Alive;
+}
+
+// The numbers that challenges ask for. Returns false for one this doesn't know.
+static bool GetQuestNumber(std::string_view Name, AActor* PlayerController, UObject* TargetObject, double& Value)
+{
+    auto PlayerState = GetQuestPlayerState(PlayerController);
+    auto GameMode = (AFortGameModeAthena*)UWorld::GetWorld()->AuthorityGameMode;
+    auto GameState = IsLiveQuestObject(GameMode) ? (AFortGameStateAthena*)GameMode->GameState : nullptr;
+    if (!PlayerState || !IsLiveQuestObject(GameState))
+        return false;
+
+    if (Name == "Athena.KillDistance")
+    {
+        AActor* Pawn = GetPawn((AFortPlayerControllerAthena*)PlayerController);
+        auto Target = IsLiveQuestObject(TargetObject) ? TargetObject->Cast<AActor>() : nullptr;
+        if (!Pawn || !Target)
+            return false;
+
+        const auto From = Pawn->K2_GetActorLocation(), To = Target->K2_GetActorLocation();
+        const double X = From.X - To.X, Y = From.Y - To.Y, Z = From.Z - To.Z;
+        Value = std::sqrt(X * X + Y * Y + Z * Z) / 100.0; // in meters
+        return true;
+    }
+
+    if (Name == "Athena.MaxTeamSize")
+    {
+        auto Playlist = AFortGameMode::GetActivePlaylist(GameState);
+        if (!Playlist)
+            return false;
+
+        Value = Playlist->HasMaxTeamSize() ? Playlist->MaxTeamSize
+            : Playlist->HasMaxSquadSize() ? Playlist->MaxSquadSize : 0;
+        return Value > 0;
+    }
+
+    if (Name == "Athena.Kills")
+    {
+        Value = PlayerState->GetEffectiveKillScore();
+        return true;
+    }
+
+    // The server doesn't know who is friends with whom, so real players in the same squad count.
+    if (Name == "SquadFriend.Count" || Name == "SquadPcbFriend.Count")
+    {
+        Value = 0;
+        if (Name == "SquadPcbFriend.Count" || !GameState->HasPlayerArray())
+            return true;
+
+        for (int32 i = 0; i < GameState->PlayerArray.Num(); i++)
+        {
+            auto Other = GameState->PlayerArray[i];
+            if (IsLiveQuestObject(Other) && Other != PlayerState && Other->TeamIndex == PlayerState->TeamIndex &&
+                Other->SquadId == PlayerState->SquadId && !(Other->HasbIsABot() && Other->bIsABot))
+                Value++;
         }
-        else if (CondTypeStart != -1 && CondTypeEnd == -1 &&
-            (c != '>' && c != '<' && c != '=' && c != '&' && c != '|'))
-            CondTypeEnd = __int64(&c - Condition.data());
-        else if (CondTypeEnd != -1 && (c == '=' || c == '&' || c == '|'))
-            NextCond = __int64(&c - Condition.data());
-
-        if (CondTypeStart != -1 && CondTypeEnd != -1 && NextCond != -1)
-            break;
+        return true;
     }
 
-    if (CondTypeStart == Condition.npos)
+    if (Name == "Athena.Rank" || Name == "Athena.Outlived")
     {
-        CondTypeStart = Condition.find(" ");
+        const auto Others = GetOthersAlive(PlayerController);
+        if (Name == "Athena.Outlived")
+        {
+            Value = (std::max)(0, GMostAlive - 1 - (int)Others.size());
+            return true;
+        }
 
-        if (CondTypeStart == Condition.npos)
-            return { false, NextCond };
+        const bool bEnded = GUI::gsStatus.load(std::memory_order_acquire) == Ended;
+        const bool bKnowsWinner = bEnded && GameState->HasWinningTeam() && GameState->WinningTeam > 0 &&
+            GameState->WinningTeam < 255;
+        if (bKnowsWinner && GameState->WinningTeam == PlayerState->TeamIndex)
+        {
+            Value = 1;
+            return true;
+        }
 
-        CondTypeStart++;
-
-        if (CondTypeEnd == Condition.npos)
-            CondTypeEnd = Condition.find(" ", CondTypeStart);
-
-        NextCond = Condition.find("&&", CondTypeEnd + 1);
-        if (NextCond == Condition.npos)
-            NextCond = Condition.find("||", CondTypeEnd + 1);
-    }
-    else if (CondTypeEnd == Condition.npos)
-        CondTypeEnd = CondTypeStart + 1;
-
-    auto Left = Condition.substr(0, CondTypeStart - 1);
-    auto CondType = Condition.substr(CondTypeStart, CondTypeEnd - CondTypeStart);
-    auto Right = Condition.substr(CondTypeEnd + 1, NextCond == Condition.npos ? NextCond : (Condition.substr(NextCond - 1, 1) == " " ? NextCond - 1 : NextCond) - CondTypeEnd - 1);
-
-    if (CondType == "HasTag" || CondType == "MissingTag")
-    {
-        FGameplayTagContainer Container;
-
-        if (Left == "Target.Tags")
-            Container = TargetTags;
-        else if (Left == "Source.Tags")
-            Container = SourceTags;
-        else if (Left == "Context.Tags")
-            Container = ContextTags;
-        else
-            return { false, NextCond };
-
-        FGameplayTag Tag(FName(UEAllocatedWString(Right.begin(), Right.end()).c_str()));
-
-        if (CondType == "HasTag")
-            return { Container.HasTag(Tag), NextCond };
-        else
-            return { !Container.HasTag(Tag), NextCond };
-    }
-    else
-    {
-        printf("Condition: %s\n", Condition.c_str());
-        printf("Hit unimplemented condition: %s, %s, %s\n", Left.c_str(), CondType.c_str(), Right.c_str());
+        // The own team and every other team that is still there.
+        std::unordered_set<int> Teams{ PlayerState->TeamIndex };
+        for (const auto Other : Others)
+            Teams.insert(Other->TeamIndex);
+        Value = (std::max)((int)Teams.size(), bKnowsWinner ? 2 : 1);
+        return true;
     }
 
-    return { false, NextCond };
+    return false;
 }
 
 static bool IsConditionMet(const FString& InCondition, const FGameplayTagContainer& TargetTags,
-    const FGameplayTagContainer& SourceTags, const FGameplayTagContainer& ContextTags)
+    const FGameplayTagContainer& SourceTags, const FGameplayTagContainer& ContextTags,
+    AActor* PlayerController, UObject* TargetObject)
 {
-    if (InCondition.Num() <= 0)
+    if (InCondition.Num() <= 1)
         return true;
 
-    auto Condition = InCondition.ToString();
+    const auto Text = InCondition.ToString();
+    auto HasTag = [&](std::string_view Container, std::string_view TagName)
+        {
+            // Asking the game for a name is slow, and the same few come back all the time.
+            static std::unordered_map<std::string, FGameplayTag> KnownTags;
+            const auto [Known, bNew] = KnownTags.try_emplace(std::string(TagName));
+            if (bNew)
+                Known->second = FGameplayTag(FName(UEAllocatedWString(TagName.begin(), TagName.end()).c_str()));
+            const FGameplayTag& Tag = Known->second;
+            const auto& Tags = Container == "Target.Tags" ? TargetTags
+                : Container == "Source.Tags" ? SourceTags : ContextTags;
+            return Tags.HasTag(Tag);
+        };
 
-    FParseConditionResult Result = ParseCondition(Condition, TargetTags, SourceTags, ContextTags);
+    auto GetNumber = [&](std::string_view Name, double& Value)
+        {
+            return GetQuestNumber(Name, PlayerController, TargetObject, Value);
+        };
 
-    if (Result.NextStart != Condition.npos)
+    TQuestCondition Condition(std::string_view(Text.data(), Text.size()), HasTag, GetNumber);
+    const bool bMet = Condition.Evaluate();
+
+    if (!Condition.bUnderstood)
     {
-    loop: if (Result.NextStart == Condition.npos)
-            return Result.bMatch;
-        auto Start = Condition.substr(Result.NextStart, 2);
-
-        if (Start == "&&")
-        {
-            Condition = Condition.substr(Result.NextStart + 2);
-
-            if (Condition.substr(0, 1) == " ")
-                Condition = Condition.substr(1);
-
-            auto LastResult = Result;
-
-            Result = ParseCondition(Condition, TargetTags, SourceTags, ContextTags);
-
-            if (!LastResult.bMatch || !Result.bMatch)
-                Result.bMatch = false;
-
-            goto loop;
-        }
-        else if (Start == "||")
-        {
-            Condition = Condition.substr(Result.NextStart + 2);
-
-            if (Condition.substr(0, 1) == " ")
-                Condition = Condition.substr(1);
-
-            auto LastResult = Result;
-
-            Result = ParseCondition(Condition, TargetTags, SourceTags, ContextTags);
-
-            if (LastResult.bMatch || Result.bMatch)
-                Result.bMatch = true;
-
-            goto loop;
-        }
-        else
-            return Result.bMatch;
+        static std::unordered_set<std::string> Logged;
+        if (Logged.emplace(Text.c_str()).second)
+            QuestReporter::Log(std::string("Unknown challenge condition: ") + Text.c_str());
     }
 
-    return Result.bMatch;
+    return bMet;
 }
 
 void GiveAccolade(AFortPlayerControllerAthena* PlayerController,
@@ -280,20 +945,23 @@ void ProgressQuest(UFortQuestManager* _this, AFortPlayerControllerAthena* Player
 
     auto AcheivedCount = QuestObjective->AchievedCount;
 
+    // Damage and the like can go past the target, which would never count as completed.
+    Count = (std::min)(Count, (int)(QuestObjective->RequiredCount - AcheivedCount));
+    if (Count <= 0)
+        return;
+
     bool bAllObjectivesCompleted = AcheivedCount + Count == QuestObjective->RequiredCount;
 
     if (bAllObjectivesCompleted)
     {
+        int Finished = 1;
         for (auto& Objective : QuestItem->Objectives)
         {
-            if (!IsLiveQuestObject(Objective) || Objective == QuestObjective)
-                continue;
-
-            bAllObjectivesCompleted = Objective->AchievedCount == Objective->RequiredCount;
-
-            if (!bAllObjectivesCompleted)
-                break;
+            if (Objective != QuestObjective && IsObjectiveFinished(Objective))
+                Finished++;
         }
+
+        bAllObjectivesCompleted = Finished >= GetNeededObjectives(QuestItem);
     }
 
     printf("[Quests] %s Completed: %s\n", BackendName.ToString().c_str(),
@@ -338,7 +1006,18 @@ void ProgressQuest(UFortQuestManager* _this, AFortPlayerControllerAthena* Player
             BackendName, Count, AcheivedCount + Count == QuestObjective->RequiredCount,
             bAllObjectivesCompleted);
     }
+
+    // The calls above only reach the player. Without this the server starts from the old count every time.
+    if (QuestObjective->AchievedCount == AcheivedCount)
+        QuestObjective->AchievedCount = AcheivedCount + Count;
+    GProgressCount++;
+
+    ReportQuestProgress(PlayerController, QuestItem, QuestObjective, Count, bAllObjectivesCompleted);
 }
+
+// Time trials and the like don't use tags: they name the row of the challenge table themselves. This is
+// that row, for the next event only.
+static const FDataTableRowHandle* GNamedRow = nullptr;
 
 std::unordered_map<AActor*, std::unordered_map<int32_t, int32_t>> CountThresholdMap;
 std::unordered_set<UFortAccoladeItemDefinition*> OnlyOnceMap;
@@ -371,15 +1050,44 @@ void UFortQuestManager::SendStatEvent__Internal(AActor* PlayerController, long l
     FGameplayTagContainer SourceTags, FGameplayTagContainer ContextTags, bool* QuestActive,
     bool* QuestCompleted)
 {
+    const auto NamedRow = GNamedRow;
+    GNamedRow = nullptr;
+
     if (!this || !IsQuestStatDispatchReady(PlayerController, StatEvent, false))
         return;
+
+    // Those rows have no tags to tell them apart, so without a name all of them would count.
+    if (!NamedRow && StatEvent == EFortQuestObjectiveStatEvent::GetCustom())
+        return;
+
+    // Finishing a challenge can send new events, which must not go on forever.
+    if (GChallengeDepth >= 4)
+        return;
+
+    FChallengeTimer Timer;
+
+    // Where it happened, which the game itself doesn't know on a server.
+    FOwnedTags OwnTargetTags(TargetTags), OwnSourceTags(SourceTags);
+    if (auto Pawn = GetPawn((AFortPlayerControllerAthena*)PlayerController))
+    {
+        static const auto InsideSafeZoneTag = MakeTag(L"Gameplay.InsideSafeZone");
+        OwnSourceTags.AddPlaces(Pawn);
+        if (!IsInStorm(Pawn))
+            OwnSourceTags.Add(InsideSafeZoneTag);
+    }
+    AddCosmetics(OwnSourceTags, (AFortPlayerControllerAthena*)PlayerController);
+    if (IsLiveQuestObject(TargetObject) && TargetObject->IsA<AFortPlayerPawnAthena>())
+        OwnTargetTags.AddPlaces((AActor*)TargetObject);
+    TargetTags = OwnTargetTags.Tags;
+    SourceTags = OwnSourceTags.Tags;
 
     static auto XPTable = FindObject<UDataTable>(L"/Game/Athena/Items/Quests/AthenaObjectiveStatXPTable.AthenaObjectiveStatXPTable");
     auto FortPC = (AFortPlayerControllerAthena*)PlayerController;
     const bool bHasLiveXPComponent = FortPC->HasXPComponent() &&
         IsLiveQuestObject(FortPC->XPComponent);
 
-    if (IsLiveQuestObject(XPTable) && bHasLiveXPComponent)
+    const double AccoladesStartMs = GetTimeMs();
+    if (!NamedRow && IsLiveQuestObject(XPTable) && bHasLiveXPComponent)
     {
         for (const auto& [ Key, Value ] : XPTable->RowMap)
         {
@@ -392,14 +1100,6 @@ void UFortQuestManager::SendStatEvent__Internal(AActor* PlayerController, long l
 
             if (!Row->HasAccoladePrimaryAssetId())
                 break;
-
-            auto Accolade = (UFortAccoladeItemDefinition*)UKismetSystemLibrary::GetObjectFromPrimaryAssetId(Row->AccoladePrimaryAssetId);
-
-            if (!Accolade)
-                continue;
-
-            if (Row->bOnceOnly && OnlyOnceMap.contains(Accolade))
-                continue;
 
             if (!TargetTags.HasAll(Row->TargetTags))
                 continue;
@@ -419,7 +1119,16 @@ void UFortQuestManager::SendStatEvent__Internal(AActor* PlayerController, long l
             if (FFortQuestObjectiveStatXPTableRow::HasExcludeContextTags() && ContextTags.HasAny(Row->ExcludeContextTags))
                 continue;
 
-            if (!IsConditionMet(Row->Condition, TargetTags, SourceTags, ContextTags))
+            if (!IsConditionMet(Row->Condition, TargetTags, SourceTags, ContextTags, PlayerController, TargetObject))
+                continue;
+
+            // Last, because asking the game for it is slow.
+            auto Accolade = (UFortAccoladeItemDefinition*)UKismetSystemLibrary::GetObjectFromPrimaryAssetId(Row->AccoladePrimaryAssetId);
+
+            if (!Accolade)
+                continue;
+
+            if (Row->bOnceOnly && OnlyOnceMap.contains(Accolade))
                 continue;
 
             if (PlayerController)
@@ -453,59 +1162,76 @@ void UFortQuestManager::SendStatEvent__Internal(AActor* PlayerController, long l
         }
     }
 
-    if (VersionInfo.FortniteVersion < 12 && StatEvent == EFortQuestObjectiveStatEvent::GetComplexCustom())
-        return; // js crashes idk why
+    GAccoladeMs += GetTimeMs() - AccoladesStartMs;
 
-    for (auto& Quest : CurrentQuests)
+    // Once per player, to see in NexusQuests.log whether the server has the player's quests.
+    static std::unordered_set<UFortQuestManager*> LoggedManagers;
+    if (LoggedManagers.emplace(this).second)
     {
-        if (!IsLiveQuestObject(Quest))
+        const std::string PlayerName = GetQuestPlayerName(FortPC);
+        if (!PlayerName.empty())
+            QuestReporter::Log(PlayerName + " has " + std::to_string(CurrentQuests.Num()) + " quests on the server");
+    }
+
+    FindLockedQuests(this);
+
+    // By number, because a finished challenge can add new ones to the list.
+    for (int32 QuestIndex = 0; QuestIndex < CurrentQuests.Num(); QuestIndex++)
+    {
+        auto Quest = CurrentQuests[QuestIndex];
+        if (!Quest || !Quest->ItemDefinition || !CanUseStatEvent(Quest->ItemDefinition, StatEvent))
             continue;
-        if (Quest->HasCompletedQuest())
+
+        if (!IsLiveQuestObject(Quest))
             continue;
 
         auto QuestDefinition = Quest->ItemDefinition;
         if (!IsLiveQuestObject(QuestDefinition))
             continue;
 
+        // Asking the game whether something is finished is slow, so only for what the event is about.
+        const auto Progress = [&](const FName& BackendName)
+            {
+                const double StartMs = GetTimeMs();
+                if (!Quest->HasCompletedQuest() && !Quest->HasCompletedObjectiveWithName(BackendName) &&
+                    !IsQuestLocked(this, QuestDefinition))
+                    ProgressQuest(this, FortPC, Quest, BackendName, Count);
+                GProgressMs += GetTimeMs() - StartMs;
+            };
+
         for (int i = 0; i < QuestDefinition->Objectives.Num(); i++)
         {
             auto& Objective = QuestDefinition->Objectives.Get(i, FFortMcpQuestObjectiveInfo::Size());
 
-            if (Quest->HasCompletedObjectiveWithName(Objective.BackendName))
-                continue;
-
             if (Objective.ObjectiveStatHandle.RowName.IsValid() && IsLiveQuestObject(
                     Objective.ObjectiveStatHandle.DataTable))
             {
-                for (auto& [Key, Value] : Objective.ObjectiveStatHandle.DataTable->RowMap)
+                auto Row = FindStatRow(Objective.ObjectiveStatHandle);
+                if (!Row || Row->Type != StatEvent)
+                    continue;
+
+                if (NamedRow)
                 {
-                    if (Key != Objective.ObjectiveStatHandle.RowName)
-                        continue;
-
-                    auto Row = (FFortQuestObjectiveStatTableRow*)Value;
-                    if (!Row)
-                        continue;
-
-                    if (Row->Type != StatEvent)
-                        continue;
-
-                    if (!TargetTags.HasAll(Row->TargetTagContainer))
-                        continue;
-
-                    if (!SourceTags.HasAll(Row->SourceTagContainer))
-                        continue;
-
-                    if (VersionInfo.FortniteVersion >= 10 && !ContextTags.HasAll(Row->ContextTagContainer))
-                        continue;
-
-                    if (!IsConditionMet(Row->Condition, TargetTags, SourceTags, ContextTags))
-                        continue;
-
-                    printf("[Quests] Update: %s\n", Objective.BackendName.ToString().c_str());
-                    ProgressQuest(this, FortPC, Quest, Objective.BackendName, Count);
+                    if (Objective.ObjectiveStatHandle.RowName == NamedRow->RowName)
+                        Progress(Objective.BackendName);
+                    continue;
                 }
+
+                if (!TargetTags.HasAll(Row->TargetTagContainer))
+                    continue;
+
+                if (!SourceTags.HasAll(Row->SourceTagContainer))
+                    continue;
+
+                if (VersionInfo.FortniteVersion >= 10 && !ContextTags.HasAll(Row->ContextTagContainer))
+                    continue;
+
+                if (!IsConditionMet(Row->Condition, TargetTags, SourceTags, ContextTags, PlayerController, TargetObject))
+                    continue;
+
+                Progress(Objective.BackendName);
             }
-            else
+            else if (!NamedRow)
             {
                 if (FFortMcpQuestObjectiveInfo::HasInlineObjectiveStats())
                 {
@@ -547,10 +1273,11 @@ void UFortQuestManager::SendStatEvent__Internal(AActor* PlayerController, long l
                         if (!bFound)
                             continue;
 
-                        if (!IsConditionMet(ObjectiveStat.Condition, TargetTags, SourceTags, ContextTags))
+                        if (!IsConditionMet(ObjectiveStat.Condition, TargetTags, SourceTags, ContextTags,
+                                PlayerController, TargetObject))
                             continue;
 
-                        ProgressQuest(this, FortPC, Quest, Objective.BackendName, Count);
+                        Progress(Objective.BackendName);
                     }
                 }
             }
@@ -559,6 +1286,59 @@ void UFortQuestManager::SendStatEvent__Internal(AActor* PlayerController, long l
 }
 
 bool bHasQueueStatEvent = false;
+
+// ComplexCustom events used to be skipped before version 12, because of a crash nobody had found.
+// Rifts, rift zones and weak points need them. Reading a condition could throw, which can't happen any
+// more, but in case that wasn't it: a crash in here switches these events off and the match goes on.
+static bool bComplexCustomBroken = false;
+
+static void SendFromPointers(UFortQuestManager* QuestManager, AActor* PlayerController, long long StatEvent,
+    int32 Count, UObject* TargetObject, FGameplayTagContainer* TargetTags,
+    FGameplayTagContainer* SourceTags, FGameplayTagContainer* ContextTags)
+{
+    QuestManager->SendStatEvent__Internal(PlayerController, StatEvent, Count, TargetObject,
+        *TargetTags, *SourceTags, *ContextTags, nullptr, nullptr);
+}
+
+static bool SendWithFaultCheck(UFortQuestManager* QuestManager, AActor* PlayerController, long long StatEvent,
+    int32 Count, UObject* TargetObject, FGameplayTagContainer* TargetTags,
+    FGameplayTagContainer* SourceTags, FGameplayTagContainer* ContextTags)
+{
+    bool bWorked = false;
+    ++GGuardedNativeCallDepth;
+    __try
+    {
+        SendFromPointers(QuestManager, PlayerController, StatEvent, Count, TargetObject, TargetTags,
+            SourceTags, ContextTags);
+        bWorked = true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+    --GGuardedNativeCallDepth;
+    return bWorked;
+}
+
+static void SendGuarded(UFortQuestManager* QuestManager, AActor* PlayerController, long long StatEvent,
+    int32 Count, UObject* TargetObject, FGameplayTagContainer* TargetTags,
+    FGameplayTagContainer* SourceTags, FGameplayTagContainer* ContextTags)
+{
+    if (VersionInfo.FortniteVersion >= 12 || StatEvent != EFortQuestObjectiveStatEvent::GetComplexCustom())
+        return SendFromPointers(QuestManager, PlayerController, StatEvent, Count, TargetObject, TargetTags,
+            SourceTags, ContextTags);
+
+    if (bComplexCustomBroken)
+        return;
+
+    const int Depth = GChallengeDepth;
+    if (!SendWithFaultCheck(QuestManager, PlayerController, StatEvent, Count, TargetObject, TargetTags,
+        SourceTags, ContextTags))
+    {
+        GChallengeDepth = Depth;
+        bComplexCustomBroken = true;
+        QuestReporter::Log("A rift, rift zone or weak point challenge crashed, so those are off until the server restarts");
+    }
+}
 
 void UFortQuestManager::SendStatEvent(AActor* PlayerController, long long StatEvent, int32 Count,
     bool bAllowQueueStatEvent, UObject* TargetObject, FGameplayTagContainer TargetTags,
@@ -582,10 +1362,178 @@ void UFortQuestManager::SendStatEvent(AActor* PlayerController, long long StatEv
 
     if (Playlist && Playlist->HasGameplayTagContainer())
         ContextTags.AppendTags(Playlist->GameplayTagContainer);
-    AdditionalSourceTags.AppendTags(PlayerSourceTags);
+    FOwnedTags SourceTags(AdditionalSourceTags);
+    SourceTags.Tags.AppendTags(PlayerSourceTags);
 
-    return SendStatEvent__Internal(PlayerController, StatEvent, Count, TargetObject, TargetTags,
-        AdditionalSourceTags, ContextTags, QuestActive, QuestCompleted);
+    SendGuarded(this, PlayerController, StatEvent, Count, TargetObject, &TargetTags,
+        &SourceTags.Tags, &ContextTags);
+}
+
+static bool IsWeakPointEvent(long long StatEvent, const FGameplayTagContainer& SourceTags)
+{
+    static const auto WeakPointTag = MakeTag(L"Athena.Quests.HitWeakPoints");
+    return StatEvent == EFortQuestObjectiveStatEvent::GetComplexCustom() && SourceTags.HasTag(WeakPointTag);
+}
+
+// Set once the game sends weak point hits itself, so that they don't count twice.
+static bool bGameSendsWeakPoints = false;
+
+void UFortQuestManager::SendWeakPointHit(AFortPlayerControllerAthena* PlayerController, UObject* TargetObject)
+{
+    if (bGameSendsWeakPoints)
+        return;
+
+    FOwnedTags SourceTags;
+    SourceTags.Add(MakeTag(L"Athena.Quests.HitWeakPoints"));
+    TrySendStatEvent(PlayerController, EFortQuestObjectiveStatEvent::GetComplexCustom(), 1, true,
+        TargetObject, FGameplayTagContainer(), SourceTags.Tags);
+}
+
+void UFortQuestManager::SendEmote(AFortPlayerControllerAthena* PlayerController, UObject* Emote)
+{
+    static const auto SprayClass = FindClass("AthenaSprayItemDefinition");
+    static const auto ToyClass = FindClass("AthenaToyItemDefinition");
+    if (!IsLiveQuestObject(Emote) || (ToyClass && Emote->IsA(ToyClass)))
+        return;
+
+    auto Item = Emote->Cast<UFortItemDefinition>();
+    FOwnedTags Tags(Item && Item->HasGameplayTags() ? Item->GameplayTags : FGameplayTagContainer());
+
+    // Where challenges can be danced isn't in the game's files for every place, so the log says where this was.
+    if (auto Pawn = GetPawn(PlayerController))
+    {
+        const auto Location = Pawn->K2_GetActorLocation();
+        QuestReporter::Log(GetQuestPlayerName(PlayerController) + " danced at X=" +
+            std::to_string((int)Location.X) + " Y=" + std::to_string((int)Location.Y) +
+            " Z=" + std::to_string((int)Location.Z));
+    }
+
+    const bool bSpray = SprayClass && Emote->IsA(SprayClass);
+    TrySendStatEvent(PlayerController, bSpray ? EFortQuestObjectiveStatEvent::GetSpray()
+        : EFortQuestObjectiveStatEvent::GetEmote(), 1, true, nullptr, FGameplayTagContainer(),
+        Tags.Tags);
+}
+
+// Whether something the game gave us is the name of a row in a table.
+static bool IsRowHandle(const void* Pointer)
+{
+    if (!Pointer || !SDK::MemReadable((void*)Pointer, sizeof(FDataTableRowHandle)))
+        return false;
+
+    const auto Row = (const FDataTableRowHandle*)Pointer;
+    return IsLiveQuestObject(Row->DataTable) && Row->DataTable->IsA<UDataTable>();
+}
+
+// The player behind a quest manager that the game gave us, and the quest manager with that player's battle
+// royale challenges. The game's own props ask for the manager of the current mode, which isn't that one here.
+static AFortPlayerControllerAthena* FindQuestPlayer(UFortQuestManager*& QuestManager)
+{
+    if (!IsLiveQuestObject(QuestManager))
+        return nullptr;
+
+    const UObject* Owner = QuestManager->GetPlayerControllerBP();
+    auto PlayerController = IsLiveQuestObject(Owner)
+        ? (AFortPlayerControllerAthena*)Owner->Cast<AFortPlayerControllerAthena>() : nullptr;
+
+    auto World = UWorld::GetWorld();
+    auto Driver = World ? (UNetDriver*)World->NetDriver : nullptr;
+    if (!PlayerController && Driver)
+    {
+        for (auto& Connection : Driver->ClientConnections)
+        {
+            if (!Connection || !IsLiveQuestObject(Connection->PlayerController))
+                continue;
+
+            auto Player = (AFortPlayerControllerAthena*)Connection->PlayerController;
+            for (int SubGame = 0; SubGame < 3 && !PlayerController; SubGame++)
+            {
+                if (Player->GetQuestManager(SubGame) == QuestManager)
+                    PlayerController = Player;
+            }
+        }
+    }
+    if (!PlayerController)
+        return nullptr;
+
+    auto AthenaManager = PlayerController->GetQuestManager(1);
+    if (IsLiveQuestObject(AthenaManager))
+        QuestManager = AthenaManager;
+    return PlayerController;
+}
+
+static void SendNamedRow(UFortQuestManager* QuestManager, const FDataTableRowHandle& Handle, int Count)
+{
+    auto PlayerController = FindQuestPlayer(QuestManager);
+    const auto Row = FindStatRow(Handle);
+    const std::string Name = Handle.RowName.ToString().c_str();
+    if (!Row || !PlayerController || Count <= 0)
+    {
+        QuestReporter::Log("The game sent " + Name + (!Row ? ", which isn't in the table"
+            : !PlayerController ? ", but it isn't known for which player" : ", with a count of 0"));
+        return;
+    }
+
+    FGameplayTagContainer None{};
+    const int Before = GProgressCount;
+    GNamedRow = &Handle;
+    QuestManager->SendStatEvent__Internal(PlayerController, Row->Type, Count, nullptr, None, None, None,
+        nullptr, nullptr);
+    GNamedRow = nullptr;
+    QuestReporter::Log("The game sent " + Name + ", which counted for " + std::to_string(GProgressCount - Before) +
+        " challenges");
+}
+
+// What this function takes differs between versions of the game, so it is read from the game.
+struct FCustomStatParam
+{
+    bool bRow = false, bCount = false;
+};
+static std::vector<FCustomStatParam> CustomStatParams;
+
+void SendCustomStatEvent(UObject* Context, FFrame& Stack)
+{
+    alignas(16) uint8 Row[64]{};
+    int32 Count = 1;
+    for (const auto& Param : CustomStatParams)
+    {
+        alignas(16) uint8 Other[64]{};
+        Stack.StepCompiledIn(Param.bRow ? (void*)Row : Param.bCount ? (void*)&Count : (void*)Other);
+    }
+    Stack.IncrementCode();
+
+    auto QuestManager = (UFortQuestManager*)Context;
+    if (IsLiveQuestObject(QuestManager) && IsRowHandle(Row))
+        SendNamedRow(QuestManager, *(FDataTableRowHandle*)Row, Count);
+}
+
+static void HookCustomStatEvent()
+{
+    auto Function = UFortQuestManager::GetDefaultObj()->GetFunction("SendCustomStatEvent");
+    std::string Names;
+    bool bHasRow = false, bFits = true;
+    if (Function)
+    {
+        for (auto& Param : Function->GetParamsNamed().NameOffsetMap)
+        {
+            const std::string Name = Param.Name.c_str();
+            Names += " " + Name;
+            CustomStatParams.push_back({ !bHasRow && Param.ElementSize == sizeof(FDataTableRowHandle),
+                Name.find("Count") != std::string::npos });
+            bHasRow |= CustomStatParams.back().bRow;
+            bFits &= Param.ElementSize <= 64;
+        }
+    }
+    bHasRow &= bFits;
+
+    QuestReporter::Log(bHasRow ? "Time trials are followed (" + Names.substr(1) + ")"
+        : "Time trials can't be followed:" + (Names.empty() ? " no such function" : Names));
+    if (bHasRow)
+        Utils::ExecHook(Function, SendCustomStatEvent);
+}
+
+bool UFortQuestManager::KnowsPlaces()
+{
+    return !GSpots.empty() && GSpotsWorld == UWorld::GetWorld();
 }
 
 bool bHasQuestActive = false;
@@ -610,9 +1558,12 @@ void SendComplexCustomStatEvent(UObject* Context, FFrame& Stack)
     Stack.IncrementCode();
     auto QuestManager = (UFortQuestManager*)Context;
 
-    auto PlayerController = (AFortPlayerControllerAthena*)QuestManager->GetPlayerControllerBP();
+    auto PlayerController = FindQuestPlayer(QuestManager);
+    if (!PlayerController)
+        return;
 
-    printf("SendComplexCustomStatEvent\n");
+    if (IsWeakPointEvent(EFortQuestObjectiveStatEvent::GetComplexCustom(), AdditionalSourceTags))
+        bGameSendsWeakPoints = true;
     QuestManager->SendStatEvent(PlayerController, EFortQuestObjectiveStatEvent::GetComplexCustom(),
         Count, false, TargetObject, TargetTags, AdditionalSourceTags);
 }
@@ -622,7 +1573,15 @@ void QueueStatEvent(UFortQuestManager* QuestManager, uint8_t InType, UObject* In
     FGameplayTagContainer* InContextTags, void* InObjectiveStat, FName InObjectiveBackendName,
     int InCount)
 {
-    printf("[QuestManager] QueueStatEvent (Event: %d)\n", InType);
+    if (!QuestManager || !InTargetTags || !InSourceTags || !InContextTags)
+        return;
+
+    if (InType == EFortQuestObjectiveStatEvent::GetCustom())
+    {
+        if (IsRowHandle(InObjectiveStat))
+            SendNamedRow(QuestManager, *(FDataTableRowHandle*)InObjectiveStat, InCount);
+        return;
+    }
 
     auto GameMode = (AFortGameModeAthena*)UWorld::GetWorld()->AuthorityGameMode;
     auto GameState = (AFortGameStateAthena*)GameMode->GameState;
@@ -632,8 +1591,365 @@ void QueueStatEvent(UFortQuestManager* QuestManager, uint8_t InType, UObject* In
     if (Playlist && Playlist->HasGameplayTagContainer())
         (*InContextTags).AppendTags(Playlist->GameplayTagContainer);
 
-    return QuestManager->SendStatEvent__Internal(QuestManager->GetPlayerControllerBP(), InType,
-        InCount, InTargetObject, *InTargetTags, *InSourceTags, *InContextTags, nullptr, nullptr);
+    if (IsWeakPointEvent(InType, *InSourceTags))
+        bGameSendsWeakPoints = true;
+
+    SendGuarded(QuestManager, QuestManager->GetPlayerControllerBP(), InType, InCount, InTargetObject,
+        InTargetTags, InSourceTags, InContextTags);
+}
+
+// Something a player damaged this frame. Its tags are kept, because it can be gone when we look again.
+struct FDamagedBuilding
+{
+    TWeakObjectPtr<AFortPlayerControllerAthena> PlayerController;
+    TWeakObjectPtr<ABuildingSMActor> Building;
+    std::unique_ptr<FOwnedTags> Tags;
+    std::string Name;
+};
+static std::vector<FDamagedBuilding> GDamagedBuildings;
+static std::unordered_set<std::string> GDestroyedNames; // already in the log
+static std::unordered_set<uint64> GDestroyedBuildings; // each one counts once
+
+void UFortQuestManager::WatchDamaged(AFortPlayerControllerAthena* PlayerController, ABuildingSMActor* Building)
+{
+    if (bHasQueueStatEvent || GUI::gsStatus.load(std::memory_order_acquire) != StartedMatch ||
+        !IsLiveQuestObject(PlayerController) || !IsLiveQuestObject(Building))
+        return;
+
+    // What players build isn't a prop, and taking down the own wall is no challenge.
+    if (Building->bPlayerPlaced)
+        return;
+
+    // Every pellet of a shotgun is a hit.
+    for (const auto& Damaged : GDamagedBuildings)
+    {
+        if (Damaged.Building.Get() == Building)
+            return;
+    }
+
+    auto Interface = (IGameplayTagAssetInterface*)Building->GetInterface(IGameplayTagAssetInterface::StaticClass());
+    if (!Interface)
+        return;
+
+    FDamagedBuilding Damaged{ PlayerController, Building, std::make_unique<FOwnedTags>(),
+        Building->Class->Name.ToString().c_str() };
+    auto GetOwnedGameplayTags = (void(*)(IGameplayTagAssetInterface*, FGameplayTagContainer*))Interface->Vft[0x2];
+    GetOwnedGameplayTags(Interface, &Damaged.Tags->Tags);
+    GDamagedBuildings.push_back(std::move(Damaged));
+}
+
+// Whether a player still has a challenge about something with these tags. Trees and walls go down all the
+// time, and sending an event for each of them would be slow.
+static bool HasDestroyChallenge(AFortPlayerControllerAthena* PlayerController, const FGameplayTagContainer& Tags)
+{
+    auto QuestManager = PlayerController->GetQuestManager(1);
+    if (!IsLiveQuestObject(QuestManager))
+        return false;
+
+    const auto Destroy = EFortQuestObjectiveStatEvent::GetDestroy();
+    for (auto Quest : QuestManager->CurrentQuests)
+    {
+        if (!Quest || !Quest->ItemDefinition || !CanUseStatEvent(Quest->ItemDefinition, Destroy) ||
+            !IsLiveQuestObject(Quest) || !IsLiveQuestObject(Quest->ItemDefinition))
+            continue;
+
+        for (int i = 0; i < Quest->ItemDefinition->Objectives.Num(); i++)
+        {
+            auto& Objective = Quest->ItemDefinition->Objectives.Get(i, FFortMcpQuestObjectiveInfo::Size());
+            if (!Objective.ObjectiveStatHandle.RowName.IsValid() || !IsLiveQuestObject(Objective.ObjectiveStatHandle.DataTable))
+                return true; // the challenge itself has the tags, so let the event decide
+
+            const auto Row = FindStatRow(Objective.ObjectiveStatHandle);
+            if (Row && Row->Type == Destroy && Tags.HasAll(Row->TargetTagContainer) && !Quest->HasCompletedQuest())
+                return true;
+        }
+    }
+    return false;
+}
+
+static void SendDestroyed()
+{
+    if (GDamagedBuildings.empty())
+        return;
+
+    std::vector<FDamagedBuilding> DamagedBuildings;
+    DamagedBuildings.swap(GDamagedBuildings);
+
+    for (const auto& Damaged : DamagedBuildings)
+    {
+        auto PlayerController = Damaged.PlayerController.Get();
+        if (!IsLiveQuestObject(PlayerController))
+            continue;
+
+        auto Building = Damaged.Building.Get();
+        const bool bStillThere = IsLiveQuestObject(Building);
+        if (bStillThere && !(Building->HasbDestroyed() && Building->bDestroyed) && Building->GetHealth() > 0)
+            continue;
+
+        // It stays around a little longer and can still be hit.
+        if (!GDestroyedBuildings.insert(((uint64)(uint32)Damaged.Building.ObjectIndex << 32) |
+            (uint32)Damaged.Building.ObjectSerialNumber).second)
+            continue;
+
+        const auto& Tags = Damaged.Tags->Tags;
+        const bool bWanted = HasDestroyChallenge(PlayerController, Tags);
+        const int Before = GProgressCount;
+        if (bWanted)
+            UFortQuestManager::TrySendStatEvent(PlayerController, EFortQuestObjectiveStatEvent::GetDestroy(), 1, true,
+                bStillThere ? Building : nullptr, Tags);
+
+        // Each kind once, and everything a challenge is about.
+        if (!GDestroyedNames.insert(Damaged.Name).second && !bWanted)
+            continue;
+
+        std::string Names;
+        for (int i = 0; i < Tags.GameplayTags.Num(); i++)
+            Names += (i ? ", " : "") + std::string(Tags.GameplayTags.Get(i, FGameplayTag::Size()).TagName.ToString().c_str());
+        std::string Outfit = "unknown";
+        if (PlayerController->HasCosmeticLoadoutPC())
+        {
+            const UObject* Character = PlayerController->CosmeticLoadoutPC.Character;
+            if (IsLiveQuestObject(Character))
+                Outfit = Character->Name.ToString().c_str();
+        }
+        QuestReporter::Log(GetQuestPlayerName(PlayerController) + " destroyed " + Damaged.Name + " (" +
+            (Names.empty() ? "no tags" : Names) + ") as " + Outfit + ", counted for " +
+            std::to_string(GProgressCount - Before) + " challenges");
+    }
+}
+
+// Who already got the events for the end of their match.
+static std::unordered_set<std::string> GFinishedPlayers;
+
+// When the bus left, to know how long someone was in the match.
+static double GMatchStartMs = 0;
+
+static QuestReporter::FMatch GetMatch(AFortPlayerControllerAthena* PlayerController)
+{
+    QuestReporter::FMatch Match;
+    double Placement = 0;
+    if (GetQuestNumber("Athena.Rank", PlayerController, nullptr, Placement))
+        Match.Placement = (int)Placement;
+    if (GMatchStartMs > 0)
+        Match.Seconds = (int)((GetTimeMs() - GMatchStartMs) / 1000);
+
+    auto PlayerState = GetQuestPlayerState(PlayerController);
+    if (!PlayerState)
+        return Match;
+
+    Match.Eliminations = (std::max)(0, (int)PlayerState->GetEffectiveKillScore());
+
+    for (auto& Connection : ((UNetDriver*)UWorld::GetWorld()->NetDriver)->ClientConnections)
+    {
+        auto Other = Connection ? GetQuestPlayerState(Connection->PlayerController) : nullptr;
+        if (!Other || Other == PlayerState || Other->TeamIndex != PlayerState->TeamIndex || Other->SquadId != PlayerState->SquadId)
+            continue;
+
+        const std::string Name = GetQuestPlayerName((AFortPlayerControllerAthena*)Connection->PlayerController);
+        if (!Name.empty())
+            Match.Squad.push_back(Name);
+    }
+    return Match;
+}
+
+void UFortQuestManager::SaveProgress(AFortPlayerControllerAthena* PlayerController)
+{
+    const std::string PlayerName = GetQuestPlayerName(PlayerController);
+    if (PlayerName.empty())
+        return;
+
+    // The game sends these itself if its own events are used.
+    if (!bHasQueueStatEvent && GFinishedPlayers.insert(PlayerName).second)
+    {
+        double Outlived = 0;
+        if (GetQuestNumber("Athena.Outlived", PlayerController, nullptr, Outlived) && Outlived >= 1)
+            TrySendStatEvent(PlayerController, EFortQuestObjectiveStatEvent::GetAthenaOutlive(), (int)Outlived, true);
+        TrySendStatEvent(PlayerController, EFortQuestObjectiveStatEvent::GetAthenaRank(), 1, true);
+    }
+    QuestReporter::Save(PlayerName, GetMatch(PlayerController));
+}
+
+// What a player does without the server getting an event for it.
+struct FWatchedPlayer
+{
+    AFortPlayerPawnAthena* Pawn = nullptr;
+    float Health = 0, Shield = 0;
+    double Healed = 0, Shielded = 0, NextHealMs = 0;
+    bool bInAir = false;
+    std::vector<FGameplayTag> Visited;
+};
+
+static void SendHealing(AFortPlayerControllerAthena* PlayerController, AFortPlayerPawnAthena* Pawn,
+    const wchar_t* TagName, double& Amount)
+{
+    const int Count = (int)Amount;
+    if (Count <= 0)
+        return;
+
+    Amount -= Count;
+    FOwnedTags TargetTags;
+    TargetTags.Add(MakeTag(TagName));
+    UFortQuestManager::TrySendStatEvent(PlayerController, EFortQuestObjectiveStatEvent::GetHeal(), Count,
+        true, Pawn, TargetTags.Tags);
+}
+
+static void WatchPlayer(AFortPlayerControllerAthena* PlayerController, FWatchedPlayer& Watched)
+{
+    auto Pawn = GetPawn(PlayerController);
+    if (!Pawn)
+        return;
+
+    const float Health = Pawn->GetHealth(), Shield = Pawn->GetShield();
+    // Being revived or respawning isn't healing.
+    const bool bDown = Pawn->HasbIsDBNO() && Pawn->bIsDBNO;
+    if (!bHasQueueStatEvent && Watched.Pawn == Pawn && !bDown && Watched.Health > 0)
+    {
+        Watched.Healed += (std::max)(0.f, Health - Watched.Health);
+        Watched.Shielded += (std::max)(0.f, Shield - Watched.Shield);
+        // Slow healing would send an event for every point.
+        if (GetTimeMs() >= Watched.NextHealMs && (std::max)(Watched.Healed, Watched.Shielded) >= 1)
+        {
+            Watched.NextHealMs = GetTimeMs() + 1000;
+            SendHealing(PlayerController, Pawn, L"Trait.Restoration.Health", Watched.Healed);
+            SendHealing(PlayerController, Pawn, L"Trait.Restoration.Shields", Watched.Shielded);
+        }
+    }
+
+    const bool bInAir = (Pawn->HasbIsSkydiving() && Pawn->bIsSkydiving) ||
+        (Pawn->HasbIsSkydivingFromBus() && Pawn->bIsSkydivingFromBus) ||
+        (Pawn->HasbIsParachuteOpen() && Pawn->bIsParachuteOpen);
+    const bool bLanded = Watched.Pawn == Pawn && Watched.bInAir && !bInAir && !bDown;
+    Watched.bInAir = bInAir;
+    Watched.Pawn = Pawn;
+    Watched.Health = bDown ? 0.f : Health;
+    Watched.Shield = Shield;
+
+    // Flying over a place isn't a visit.
+    if (bInAir)
+        return;
+
+    if (bLanded && UFortQuestManager::KnowsPlaces())
+    {
+        const auto Location = Pawn->K2_GetActorLocation();
+        QuestReporter::Log(GetQuestPlayerName(PlayerController) + " landed at X=" + std::to_string((int)Location.X) +
+            " Y=" + std::to_string((int)Location.Y) + " Z=" + std::to_string((int)Location.Z));
+        UFortQuestManager::TrySendStatEvent(PlayerController, EFortQuestObjectiveStatEvent::GetLand(), 1, true, Pawn);
+    }
+
+    std::string Names;
+    for (const auto& Place : GetPlaces(Pawn))
+    {
+        const bool bKnown = std::any_of(Watched.Visited.begin(), Watched.Visited.end(),
+            [&](const FGameplayTag& Tag) { return Tag.TagName == Place.TagName; });
+        if (bKnown)
+            continue;
+
+        Watched.Visited.push_back(Place);
+        Names += (Names.empty() ? "" : ", ") + std::string(Place.TagName.ToString().c_str());
+    }
+
+    if (!Names.empty())
+    {
+        QuestReporter::Log(GetQuestPlayerName(PlayerController) + " is at " + Names);
+        UFortQuestManager::TrySendStatEvent(PlayerController, EFortQuestObjectiveStatEvent::GetVisit(), 1,
+            true, Pawn);
+    }
+}
+
+void UFortQuestManager::TickProgress(UWorld* World, UNetDriver* Driver)
+{
+    static UWorld* LastWorld = nullptr;
+    static bool bWasEnded = false;
+    static double LastTickMs = 0, NextSaveMs = 0;
+    static double NextWatchMs = 0;
+    static double NextLandmarksMs = 0;
+    static int LandmarkReads = 0;
+    static int SlowFrames = 0;
+    static std::unordered_map<UObject*, FWatchedPlayer> WatchedPlayers;
+
+    const double Now = GetTimeMs();
+    const double FrameMs = LastTickMs > 0 ? Now - LastTickMs : 0;
+    const auto Status = GUI::gsStatus.load(std::memory_order_acquire);
+    LastTickMs = Now;
+
+    // A new match: what nobody played out is gone.
+    if (World != LastWorld || (bWasEnded && Status != Ended))
+    {
+        QuestReporter::StartMatch();
+        GFinishedPlayers.clear();
+        GMostAlive = 0;
+        GMatchStartMs = 0;
+        GDamagedBuildings.clear();
+        GDestroyedNames.clear();
+        GDestroyedBuildings.clear();
+        WatchedPlayers.clear();
+        GLockedQuests.clear();
+        GLandmarks.clear();
+        NextLandmarksMs = 0;
+        LandmarkReads = 0;
+        ReadSpots(World);
+    }
+    LastWorld = World;
+    bWasEnded = Status == Ended;
+
+    if (Status == StartedMatch && GMatchStartMs <= 0)
+        GMatchStartMs = Now;
+
+    // The server aims for 30 frames a second, so 33 ms each.
+    if (Status == StartedMatch && FrameMs > 60 && SlowFrames < 500)
+    {
+        SlowFrames++;
+        QuestReporter::Log("Slow frame: " + std::to_string((int)FrameMs) + " ms, of which " +
+            std::to_string((int)GChallengeMs) + " ms for " + std::to_string(GChallengeEvents) +
+            " challenge events (accolades " + std::to_string((int)GAccoladeMs) + ", updating challenges " +
+            std::to_string((int)GProgressMs) + ")");
+    }
+    GChallengeMs = 0;
+    GAccoladeMs = 0;
+    GProgressMs = 0;
+    GChallengeEvents = 0;
+
+    SendDestroyed();
+
+    if (Status == StartedMatch && Now >= NextWatchMs)
+    {
+        NextWatchMs = Now + 250;
+        GMostAlive = (std::max)(GMostAlive, (int)GetOthersAlive(nullptr).size());
+
+        // Once more if the map wasn't ready before.
+        static UWorld* LastTriedWorld = nullptr;
+        if (GSpots.empty() && LastTriedWorld != World)
+        {
+            LastTriedWorld = World;
+            ReadSpots(World);
+        }
+
+        // Again a little later, for parts of the map that weren't loaded yet.
+        if (LandmarkReads < 2 && Now >= NextLandmarksMs)
+        {
+            LandmarkReads++;
+            NextLandmarksMs = Now + 40000;
+            ReadLandmarks(World);
+        }
+
+        for (auto& Connection : Driver->ClientConnections)
+        {
+            if (Connection && IsLiveQuestObject(Connection->PlayerController))
+                WatchPlayer((AFortPlayerControllerAthena*)Connection->PlayerController,
+                    WatchedPlayers[Connection->PlayerController]);
+        }
+    }
+
+    // Everyone who is still there when the match ends has played it out.
+    if (Status == Ended && Now >= NextSaveMs)
+    {
+        NextSaveMs = Now + 1000;
+        for (auto& Connection : Driver->ClientConnections)
+        {
+            if (Connection && Connection->PlayerController)
+                SaveProgress((AFortPlayerControllerAthena*)Connection->PlayerController);
+        }
+    }
 }
 
 void UFortQuestManager::PostLoadHook()
@@ -641,7 +1957,10 @@ void UFortQuestManager::PostLoadHook()
     auto QueueStatEventAddr = FindQueueStatEvent();
 
     bHasQueueStatEvent = QueueStatEventAddr != 0;
+    QuestReporter::Log(bHasQueueStatEvent ? "The game's own challenge events are used"
+        : "The game's own challenge events were not found, so only Magnesium's are used");
     Utils::Hook(QueueStatEventAddr, QueueStatEvent);
+    HookCustomStatEvent();
 
     if (!bHasQueueStatEvent)
     {

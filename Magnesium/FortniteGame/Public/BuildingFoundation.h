@@ -1,5 +1,6 @@
 #pragma once
 #include "../../pch.h"
+#include "GameplayTagContainer.h"
 
 struct FBox
 {
@@ -55,6 +56,7 @@ public:
 
     DEFINE_STRUCT_PROP(FoundationLocation, FVector);
     DEFINE_STRUCT_PROP(BoundingBox, FBox);
+    DEFINE_STRUCT_PROP(GameplayTags, FGameplayTagContainer); // the places it is in
 };
 
 class ABuildingFoundation : public AActor
@@ -69,6 +71,7 @@ public:
     DEFINE_PROP(StreamingBoundingBox, FBox);
     DEFINE_PROP(DynamicFoundationType, uint8);
     DEFINE_PROP(LevelToStream, FName);
+    DEFINE_PROP(AdditionalWorlds, TArray<TSoftObjectPtr<UObject>>);
     DEFINE_BITFIELD_PROP(bServerStreamedInLevel);
     DEFINE_BITFIELD_PROP(bFoundationEnabled);
 

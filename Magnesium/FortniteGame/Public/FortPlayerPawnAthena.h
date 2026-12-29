@@ -136,6 +136,7 @@ public:
     DEFINE_PROP(LastFallDistance, float);
     DEFINE_PROP(GameplayTags, FGameplayTagContainer);
     DEFINE_BITFIELD_PROP(bIsInAnyStorm);
+    DEFINE_BITFIELD_PROP(bIsOutsideSafeZone);
     DEFINE_BITFIELD_PROP(bIsInsideSafeZone);
     DEFINE_PROP(AIControllerClass, TSubclassOf<AActor>);
     DEFINE_PROP(PlayerState, AActor*);
@@ -162,6 +163,7 @@ public:
     DEFINE_BITFIELD_PROP(bIsHiddenForDeath);
     DEFINE_BITFIELD_PROP(bIsSkydiving);
     DEFINE_BITFIELD_PROP(bIsSkydivingFromBus);
+    DEFINE_BITFIELD_PROP(bIsParachuteOpen);
     DEFINE_PROP(GliderRedeployAllowedRow, FScalableFloat);
     DEFINE_PROP(GliderRedeployLateralVelocityMultiplierRow, FScalableFloat);
     DEFINE_PROP(GliderRedeployHeighLimitRow, FScalableFloat);

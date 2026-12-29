@@ -4486,11 +4486,12 @@ void AFortPlayerPawnAthena::EndSkydiving(AFortPlayerPawnAthena* Pawn)
     PlayerController = ResolveCurrentPlayerController(Pawn);
     AFortPlayerControllerAthena::FinalizeRespawnAfterLanding(PlayerController, Pawn);
 
-    if (PlayerController && Pawn->bIsSkydiving)
+    // Otherwise TickProgress sees the landing, and where it was.
+    if (PlayerController && Pawn->bIsSkydiving && !UFortQuestManager::KnowsPlaces())
         UFortQuestManager::TrySendStatEvent(PlayerController,
             EFortQuestObjectiveStatEvent::GetLand(), 1, true, Pawn);
 
-    if (PlayerController && Pawn && Pawn->bIsSkydivingFromBus)
+    if (PlayerController && Pawn && Pawn->bIsSkydivingFromBus && !UFortQuestManager::KnowsPlaces())
     {
         UFortQuestManager::TrySendStatEvent(PlayerController,
             EFortQuestObjectiveStatEvent::GetVisit(), 1, true, Pawn);

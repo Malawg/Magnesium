@@ -15,6 +15,7 @@
 #include "../../FortniteGame/Public/FortMinigame.h"
 #include "../../FortniteGame/Public/FortPhysicsPawn.h"
 #include "../../FortniteGame/Public/FortPlayerPawnAthena.h"
+#include "../../FortniteGame/Public/FortQuestManager.h"
 #include "../../FortniteGame/Public/FortVehicleMods.h"
 #include "../../FortniteGame/Public/FortWeapon.h"
 #include "../Public/AbilitySystemComponent.h"
@@ -1674,6 +1675,7 @@ void UNetDriver::TickFlush(UNetDriver* Driver, float DeltaSeconds)
     }
 
     HotfixReload::Tick(ActiveWorld, Driver);
+    UFortQuestManager::TickProgress(ActiveWorld, Driver);
     GUI::SafeZoneMapGameTick();
     GUI::PlayerNamesGameTick();
     if (auto World = UWorld::GetWorld();
@@ -1816,6 +1818,7 @@ void UNetDriver::TickFlush__RepGraph(UNetDriver* Driver, float DeltaSeconds)
     }
 
     HotfixReload::Tick(ActiveWorld, Driver);
+    UFortQuestManager::TickProgress(ActiveWorld, Driver);
     GUI::SafeZoneMapGameTick();
     GUI::PlayerNamesGameTick();
     if (auto World = UWorld::GetWorld();
@@ -2000,6 +2003,7 @@ void UNetDriver::TickFlush__Iris(UNetDriver* Driver, float DeltaSeconds)
     }
 
     HotfixReload::Tick(ActiveWorld, Driver);
+    UFortQuestManager::TickProgress(ActiveWorld, Driver);
     GUI::SafeZoneMapGameTick();
     GUI::PlayerNamesGameTick();
     if (auto World = UWorld::GetWorld();

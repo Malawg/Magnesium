@@ -91,6 +91,7 @@ public:
     DEFINE_PROP(AdditionalLevelsServerOnly, TArray<TSoftObjectPtr<UWorld>>);
     DEFINE_PROP(GarbageCollectionFrequency, float);
     DEFINE_PROP(MaxSquadSize, int32);
+    DEFINE_PROP(MaxTeamSize, int32);
     DEFINE_PROP(LootTierData, TSoftObjectPtr<UDataTable>);
     DEFINE_PROP(LootPackages, TSoftObjectPtr<UDataTable>);
     DEFINE_PROP(AirCraftBehavior, uint8);

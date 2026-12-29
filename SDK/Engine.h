@@ -740,6 +740,7 @@ namespace SDK
 		UCLASS_COMMON_MEMBERS(ULevel);
 
 		DEFINE_PROP(OwningWorld, UObject*);
+		DEFINE_PROP(WorldSettings, UObject*);
 		DEFINE_BITFIELD_PROP(bIsVisible);
 	};
 

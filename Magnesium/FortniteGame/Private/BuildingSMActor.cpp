@@ -6,6 +6,7 @@
 #include "../Public/FortWeapon.h"
 #include "../Public/FortKismetLibrary.h"
 #include "../Public/FortPlayerControllerAthena.h"
+#include "../Public/FortQuestManager.h"
 #include "../../Engine/Public/AbilitySystemComponent.h"
 #include "../../Erbium/Public/Configuration.h"
 
@@ -16,6 +17,10 @@ void ABuildingSMActor::OnDamageServer(ABuildingSMActor* Actor, float Damage,
     auto GameState = ((AFortGameStateAthena*)UWorld::GetWorld()->GameState);
     auto GameMode = ((AFortGameMode*)UWorld::GetWorld()->AuthorityGameMode);
     auto Controller = (AFortPlayerControllerAthena*)InstigatedBy;
+
+    // For challenges to destroy something, which count with any weapon.
+    if (InstigatedBy && InstigatedBy->IsA<AFortPlayerControllerAthena>() && Actor->IsA<ABuildingSMActor>())
+        UFortQuestManager::WatchDamaged(Controller, Actor);
 
     if (!InstigatedBy || !Actor->IsA<ABuildingSMActor>() || Actor->bPlayerPlaced ||
         Actor->GetHealth() == 1 || (Actor->HasbAllowResourceDrop() && !Actor->bAllowResourceDrop))
@@ -29,6 +34,10 @@ void ABuildingSMActor::OnDamageServer(ABuildingSMActor* Actor, float Damage,
     if (!InstigatedBy->IsA<AFortPlayerControllerAthena>() || !Controller->WorldInventory)
         return OnDamageServerOG(Actor, Damage, DamageTags, Momentum, HitInfo, InstigatedBy,
             DamageCauser, EffectContext);
+
+    // The same check as for the weak spot effect below.
+    if (Damage == 100.f)
+        UFortQuestManager::SendWeakPointHit(Controller, Actor);
 
     auto Resource = UFortKismetLibrary::K2_GetResourceItemDefinition(Actor->ResourceType);
     if (!Resource)
