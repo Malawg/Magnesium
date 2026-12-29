@@ -12709,6 +12709,8 @@ void GUI::Init()
             ImGui::RadioButton("The Combine", &SelectedMap, (int)Map::Crucible);
             ImGui::RadioButton("Flat Grid", &SelectedMap, (int)Map::FlatGrid);
             ImGui::RadioButton("Prop Hunt", &SelectedMap, (int)Map::PropHunt);
+            ImGui::RadioButton("Nexus C1S3", &SelectedMap, (int)Map::NexusC1S3);
+            ImGui::RadioButton("Nexus Proto Terrain", &SelectedMap, (int)Map::NexusV1);
 
             EndSectionBody();
 
@@ -12762,6 +12764,17 @@ void GUI::Init()
             case (int)Map::PropHunt:
             {
                 FConfiguration::CustomMap = L"open /Game/Creative/Maps/Islands/105x105/Loki/Loki_Island_105x105_M";
+                break;
+            }
+            // Make sure to update this path if giving og maps their own folders.
+            case (int)Map::NexusC1S3:
+            {
+                FConfiguration::CustomMap = L"open /Game/Athena/Maps/Athena_Terrain_35";
+                break;
+            }
+            case (int)Map::NexusV1:
+            {
+                FConfiguration::CustomMap = L"open /Game/Nexus/Maps/Proto_Terrain";
                 break;
             }
             default:

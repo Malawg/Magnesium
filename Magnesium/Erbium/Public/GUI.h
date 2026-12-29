@@ -39,7 +39,7 @@ enum class Plot : int
 enum class Map : int
 {
     Papaya, Crucible, TutorialMap, EmptyTest, Faceoff, Playground, DADBRO, Kevin, FlatGrid,
-    PropHunt,
+    PropHunt, NexusC1S3, NexusV1,
 };
 
 class GUI

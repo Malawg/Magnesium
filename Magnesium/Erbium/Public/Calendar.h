@@ -17,7 +17,11 @@ namespace Calendar
 {
     static inline bool HasSnowMap()
     {
-        return VersionInfo.FortniteVersion >= 7.10 && VersionInfo.FortniteVersion < 7.40 ||
+        /*return VersionInfo.FortniteVersion >= 7.10 && VersionInfo.FortniteVersion < 7.40 ||
+            VersionInfo.FortniteVersion == 11.3 || VersionInfo.FortniteVersion == 15.10 ||
+            std::floor(VersionInfo.FortniteVersion) == 19;*/
+
+        return VersionInfo.FortniteVersion >= 7.10 && VersionInfo.FortniteVersion <= 10.40 ||
             VersionInfo.FortniteVersion == 11.3 || VersionInfo.FortniteVersion == 15.10 ||
             std::floor(VersionInfo.FortniteVersion) == 19;
     }
@@ -69,7 +73,10 @@ namespace Calendar
 
         const double Version = VersionInfo.FortniteVersion;
 
-        if (Version == 7.10 || Version == 7.20 || Version == 7.30)
+        //if (Version == 7.10 || Version == 7.20 || Version == 7.30)
+
+        // this will just allow nexus to be able to use s7 snow
+        if (Version >= 7.10 && Version <= 10.40)
         {
             return { ESnowValueModel::Alpha, 0.f, 1.f, SeasonSevenPresets,
                 sizeof(SeasonSevenPresets) / sizeof(SeasonSevenPresets[0]),
@@ -228,7 +235,10 @@ namespace Calendar
 
     static inline float GetFullSnowMapValue()
     {
-        if (VersionInfo.FortniteVersion == 7.10 || VersionInfo.FortniteVersion == 7.30)
+        //if (VersionInfo.FortniteVersion == 7.10 || VersionInfo.FortniteVersion == 7.30)
+
+        // Should just use the whole back half of chapter 1, allowing for porting
+        if (VersionInfo.FortniteVersion >= 7.10 && VersionInfo.FortniteVersion <= 10.40)
         {
             std::vector<std::pair<float, float>> TimeAndValues = { { 0, 1.2f}, { 0.68104035f, 4.6893263f }, { 0.9632137f, 10.13335f }, { 1.0f, 15.0f } };
             return TimeAndValues[3].first;

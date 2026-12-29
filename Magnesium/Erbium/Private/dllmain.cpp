@@ -506,6 +506,7 @@ void Main()
     SDK::DbgLog("Main: cp14 (LocalPlayers handled)\n");
 
     const wchar_t* terrainOpen = L"open Athena_Terrain";
+    //terrainOpen = L"open /Game/Nexus/Maps/Nexus_Terrain";
 
     if (wcsstr(FConfiguration::Playlist, L"/MoleGame/Playlists/Playlist_MoleGame"))
     {
@@ -562,6 +563,20 @@ void Main()
     {
         if (VersionInfo.FortniteVersion >= 27.00)
         {
+            /*
+            if (VersionInfo.FortniteVersion >= 43.00)
+                terrainOpen = L"open Delilah_Terrain";
+            else if (VersionInfo.FortniteVersion >= 41.00)
+                terrainOpen = L"open Apollo_Terrain"; // will be hera v2, once I can figure out what the name is
+            else if (VersionInfo.FortniteVersion >= 39.00)
+                terrainOpen = L"open Hera_Terrain";
+            else if (VersionInfo.FortniteVersion >= 38.00)
+                terrainOpen = L"open WildEstate_Terrain";
+            else if (VersionInfo.FortniteVersion >= 33.00)
+                terrainOpen = L"open Hermes_Terrain";
+            else if (VersionInfo.FortniteVersion >= 32.00)
+                terrainOpen = L"open Apollo_Terrain"; // verify that this is the map name for Fortnite: Remix, they may have renamed it to Clyde instead.
+            */
             if (VersionInfo.FortniteVersion >= 28.00)
                 terrainOpen = L"open Helios_Terrain";
         }

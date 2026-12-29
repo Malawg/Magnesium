@@ -374,6 +374,11 @@ const std::unordered_map<std::string, std::string> Misc::ItemNames = {
     { "skhammer", "WID_Blunt_Hammer_Stormking_SR_Ore_T05" },
     { "skcrystalhammer", "WID_Blunt_Hammer_Stormking_SR_Crystal_T05" },
     { "gnome", "GnomeGun2" },
+    { "swing_c", "WID_Shotgun_Swing_Athena_C" },
+    { "swing_uc", "WID_Shotgun_Swing_Athena_UC" },
+    { "swing_r", "WID_Shotgun_Swing_Athena_R" },
+    { "swing_vr", "WID_Shotgun_Swing_Athena_VR" },
+    { "swing_sr", "WID_Shotgun_Swing_Athena_SR" },
 };
 
 const std::unordered_map<std::string, std::string> Misc::ObjectNames = {
