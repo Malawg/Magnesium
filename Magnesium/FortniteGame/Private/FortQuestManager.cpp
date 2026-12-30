@@ -100,8 +100,8 @@ namespace
 
     // Prestige challenges count once all standard ones of their mission are finished. The backend saves a match
     // when it is over, so a set that is finished during a match opens the next one after it.
-    // Empty until the player's challenges have arrived.
-    std::unordered_map<UFortQuestManager*, std::unordered_set<std::string>> GLockedQuests;
+    // Empty until the player's challenges have arrived. With what each one waits for, for the log.
+    std::unordered_map<UFortQuestManager*, std::unordered_map<std::string, std::string>> GLockedQuests;
 
     std::string GetQuestName(UFortQuestItemDefinition* QuestDefinition)
     {
@@ -125,17 +125,39 @@ namespace
         auto& Locked = GLockedQuests[QuestManager];
         for (const auto& Mission : GSeasonMissions)
         {
-            if (std::any_of(Mission.Standard.begin(), Mission.Standard.end(),
-                [&](const char* Name) { return Unfinished.contains(Name); }))
-                Locked.insert(Mission.Prestige.begin(), Mission.Prestige.end());
+            std::string Missing;
+            for (const char* Name : Mission.Standard)
+            {
+                if (Unfinished.contains(Name))
+                    Missing += (Missing.empty() ? "" : ", ") + std::string(Name);
+            }
+            if (Missing.empty())
+                continue;
+
+            for (const char* Name : Mission.Prestige)
+                Locked[Name] = Missing;
         }
     }
 
     bool IsQuestLocked(UFortQuestManager* QuestManager, UFortQuestItemDefinition* QuestDefinition)
     {
         const auto Found = GLockedQuests.find(QuestManager);
-        return Found != GLockedQuests.end() && !Found->second.empty() &&
-            Found->second.contains(GetQuestName(QuestDefinition));
+        if (Found == GLockedQuests.end() || Found->second.empty())
+            return false;
+
+        const std::string Name = GetQuestName(QuestDefinition);
+        const auto Locked = Found->second.find(Name);
+        if (Locked == Found->second.end())
+            return false;
+
+        // Once for each challenge.
+        if (!Locked->second.empty())
+        {
+            QuestReporter::Log(Name + " doesn't count yet, because these standard challenges of its mission aren't finished: " +
+                Locked->second);
+            Locked->second.clear();
+        }
+        return true;
     }
 
     // How often a challenge got further, to tell in the log whether an event was of use.
@@ -145,7 +167,12 @@ namespace
     // Only the row's place is kept, and it is checked again, because hotfixes can change the table.
     FFortQuestObjectiveStatTableRow* FindStatRow(const FDataTableRowHandle& Handle)
     {
-        static std::unordered_map<UDataTable*, std::unordered_map<uint64, int32>> Places;
+        struct FPlace
+        {
+            int32 Index = -1;
+            ULONGLONG NextSearchMs = 0;
+        };
+        static std::unordered_map<UDataTable*, std::unordered_map<uint64, FPlace>> Places;
 
         if (!Handle.DataTable || !Handle.RowName.IsValid())
             return nullptr;
@@ -159,21 +186,27 @@ namespace
 
         const uint64 NameKey = ((uint64)(uint32)Handle.RowName.ComparisonIndex << 32) |
             (VersionInfo.FortniteVersion >= 20.00 ? 0u : (uint32)Handle.RowName.Number);
-        auto& Place = Places[Handle.DataTable].try_emplace(NameKey, -1).first->second;
-        if (!IsRow(Place))
+        auto& Place = Places[Handle.DataTable][NameKey];
+        if (!IsRow(Place.Index))
         {
-            Place = -1;
+            // A row that isn't there was searched again for every event.
+            const ULONGLONG Now = GetTickCount64();
+            if (Now < Place.NextSearchMs)
+                return nullptr;
+
+            Place.Index = -1;
+            Place.NextSearchMs = Now + 30000;
             for (int32 Index = 0; Index < Rows.NumAllocated(); Index++)
             {
                 if (IsRow(Index))
                 {
-                    Place = Index;
+                    Place = { Index, 0 };
                     break;
                 }
             }
         }
 
-        return Place < 0 ? nullptr : (FFortQuestObjectiveStatTableRow*)Rows.Elements[Place].Value();
+        return Place.Index < 0 ? nullptr : (FFortQuestObjectiveStatTableRow*)Rows.Elements[Place.Index].Value();
     }
 
     // Whether a challenge can react to a kind of event at all. Most can't, and the full check of a
@@ -635,7 +668,7 @@ namespace
 
     // Time spent on challenges since the last frame, for the slow frames in NexusQuests.log.
     double GChallengeMs = 0;
-    double GAccoladeMs = 0, GProgressMs = 0; // parts of it
+    double GTagsMs = 0, GAccoladeMs = 0, GProgressMs = 0; // parts of it
     int GChallengeEvents = 0;
     int GChallengeDepth = 0;
 
@@ -1087,6 +1120,7 @@ void UFortQuestManager::SendStatEvent__Internal(AActor* PlayerController, long l
         IsLiveQuestObject(FortPC->XPComponent);
 
     const double AccoladesStartMs = GetTimeMs();
+    GTagsMs += AccoladesStartMs - Timer.StartMs;
     if (!NamedRow && IsLiveQuestObject(XPTable) && bHasLiveXPComponent)
     {
         for (const auto& [ Key, Value ] : XPTable->RowMap)
@@ -1901,10 +1935,11 @@ void UFortQuestManager::TickProgress(UWorld* World, UNetDriver* Driver)
         SlowFrames++;
         QuestReporter::Log("Slow frame: " + std::to_string((int)FrameMs) + " ms, of which " +
             std::to_string((int)GChallengeMs) + " ms for " + std::to_string(GChallengeEvents) +
-            " challenge events (accolades " + std::to_string((int)GAccoladeMs) + ", updating challenges " +
+            " challenge events (places and tags " + std::to_string((int)GTagsMs) + ", accolades " + std::to_string((int)GAccoladeMs) + ", updating challenges " +
             std::to_string((int)GProgressMs) + ")");
     }
     GChallengeMs = 0;
+    GTagsMs = 0;
     GAccoladeMs = 0;
     GProgressMs = 0;
     GChallengeEvents = 0;
