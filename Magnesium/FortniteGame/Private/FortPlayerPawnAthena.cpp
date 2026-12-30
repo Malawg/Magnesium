@@ -4692,6 +4692,8 @@ bool AFortPlayerPawnAthena::ReviveFromDBNOCompat(AFortPlayerPawnAthena* Pawn,
         "version=%.2f\n", (void*)Pawn, (void*)DeadController, (void*)EventInstigator,
         (int)bStillDBNO, FinalHealth, (int)bNativeLowerInvoked, (int)bManualReviveInvoked,
         (int)bForceReviveInvoked, (int)bSucceeded, VersionInfo.FortniteVersion);
+    if (bSucceeded)
+        UFortQuestManager::SendRevive((AActor*)EventInstigator, Pawn);
     return bSucceeded;
 }
 

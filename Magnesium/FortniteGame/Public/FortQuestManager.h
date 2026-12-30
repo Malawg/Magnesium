@@ -49,6 +49,11 @@ public:
     DEFINE_ENUM_PROP(AthenaRank);
     DEFINE_ENUM_PROP(AthenaOutlive);
     DEFINE_ENUM_PROP(Destroy);
+    DEFINE_ENUM_PROP(SquadDamage);
+    DEFINE_ENUM_PROP(RevivePlayer);
+    DEFINE_ENUM_PROP(PlaceTrap);
+    DEFINE_ENUM_PROP(AthenaMarker);
+    DEFINE_ENUM_PROP(Ability);
 };
 
 class IGameplayTagAssetInterface : public IInterface
@@ -231,6 +236,18 @@ public:
     static void SendWeakPointHit(class AFortPlayerControllerAthena* PlayerController, UObject* TargetObject);
     // Damaging something. TickProgress looks a moment later whether that destroyed it.
     static void WatchDamaged(class AFortPlayerControllerAthena* PlayerController, class ABuildingSMActor* Building);
+    // Damage to what opponents built. Damage to players is read from the game by TickProgress.
+    static void AddStructureDamage(class AFortPlayerControllerAthena* PlayerController, class ABuildingSMActor* Building,
+        float Amount, const FGameplayTagContainer& DamageTags, AActor* Weapon);
+    // Damage to a supply drop, which only counts while it is coming down. Other things are ignored.
+    static void AddDropDamage(class AFortPlayerControllerAthena* PlayerController, AActor* Drop, float Amount);
+    static bool CanReadDamage();
+    static void SendRevive(AActor* Reviver, class AFortPlayerPawnAthena* Revived);
+    static void SendTrap(class AFortPlayerControllerAthena* PlayerController, const UObject* ItemDefinition, AActor* Trap);
+    // Request is the game's FortClientMarkerRequest.
+    static void SendMarker(class AFortPlayerControllerAthena* PlayerController, uint8* Request);
+    // Starting an ability, such as holding a grenade.
+    static void WatchAbility(UObject* Owner, class UFortGameplayAbility* Ability, UObject* SourceObject);
     // Dancing or spraying, which some challenges want at a certain place.
     static void SendEmote(class AFortPlayerControllerAthena* PlayerController, UObject* Emote);
     // Whether the map says what its places are called. Then TickProgress takes care of visits.

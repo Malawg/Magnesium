@@ -282,6 +282,9 @@ public:
     DEFINE_BITFIELD_PROP(bIsInCountdown);
     DEFINE_BITFIELD_PROP(bIsInFinalCountdown);
 
+    // The hot spots, in gold on the map.
+    DEFINE_PROP(GoldenPoiLocationTags, FGameplayTagContainer);
+
     DEFINE_FUNC(OnRep_CurrentPlaylistInfo, void);
     DEFINE_FUNC(OnRep_CurrentPlaylistData, void);
     DEFINE_FUNC(OnRep_CurrentPlaylistId, void);

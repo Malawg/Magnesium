@@ -13489,9 +13489,19 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
                 GetOwnedGameplayTags(Interface, &TargetTags);
             }
 
+                // What it was done with, for challenges that want a certain weapon.
+                FGameplayTagContainer WeaponTags{};
+                WeaponTags.AppendTags(DeathTags);
+                auto KillWeapon = ResolveDeathReportWeapon(DeathReport);
+                if (KillWeapon && KillWeapon->WeaponData && KillWeapon->WeaponData->HasGameplayTags())
+                    WeaponTags.AppendTags(KillWeapon->WeaponData->GameplayTags);
+
                 UFortQuestManager::TrySendStatEvent(KillerPlayerController,
                     EFortQuestObjectiveStatEvent::GetKill(), 1, false,
-                    PlayerController->Pawn, TargetTags);
+                    PlayerController->Pawn, TargetTags, WeaponTags);
+
+                WeaponTags.GameplayTags.Free();
+                WeaponTags.ParentTags.Free();
 
                 TargetTags.GameplayTags.Free();
                 TargetTags.ParentTags.Free();
@@ -14885,6 +14895,8 @@ static void ServerAddMapMarker(UObject* Context, FFrame& Stack)
             }
         }
     }
+
+    UFortQuestManager::SendMarker(PlayerController, (uint8*)Stack.Locals);
 
     if (ServerAddMapMarkerOG)
         return ServerAddMapMarkerOG(Context, Stack);
@@ -25319,6 +25331,8 @@ static void TickPendingReviveVerifications()
             SDK::DbgLog("[Revive] deferred native result request=%d "
                 "target=%p health=%.2f success=%d\n", Pending.RequestId, (void*)TargetPawn,
                 NativeHealth, (int)(FPlatformMath::IsFinite(NativeHealth) && NativeHealth > 0.f));
+            if (FPlatformMath::IsFinite(NativeHealth) && NativeHealth > 0.f)
+                UFortQuestManager::SendRevive(ReviverController, TargetPawn);
             continue;
         }
 

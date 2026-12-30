@@ -3,6 +3,7 @@
 #include "../../Erbium/Public/Finders.h"
 #include "../../FortniteGame/Public/FortKismetLibrary.h"
 #include "../../FortniteGame/Public/FortWeapon.h"
+#include "../../FortniteGame/Public/FortQuestManager.h"
 
 uint64 ConstructAbilitySpec;
 uint64 GiveAbility_;
@@ -105,6 +106,8 @@ void UAbilitySystemComponent::InternalServerTryActivateAbility(
     Spec->InputPressed = true;
     UObject* AbilitySourceObject = Spec->HasSourceObject() ? Spec->SourceObject : nullptr;
     AFortWeaponRanged::NotifyServerAbilityActivationStarted(AbilitySourceObject);
+    // Before it starts, because some items are gone right away.
+    UFortQuestManager::WatchAbility(AbilitySystemComponent->Outer, AbilityToActivate, AbilitySourceObject);
 
     UFortGameplayAbility* InstancedAbility = nullptr;
     auto InternalTryActivateAbility = (bool (*)(UAbilitySystemComponent*,

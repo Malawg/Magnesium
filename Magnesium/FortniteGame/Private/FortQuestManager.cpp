@@ -4,6 +4,8 @@
 #include "../Public/FortPlayerControllerAthena.h"
 #include "../Public/SeasonMissions.h"
 #include "../Public/BuildingSMActor.h"
+#include "../Public/FortWeapon.h"
+#include "../Public/FortInventory.h"
 #include "../../Engine/Public/NetDriver.h"
 #include "../../Erbium/Public/GUI.h"
 #include "../../Erbium/Public/QuestCondition.h"
@@ -17,21 +19,42 @@
 
 namespace
 {
+    // Reads an object that may be gone. Asking Windows first whether the memory is there (SDK::MemReadable)
+    // is slow, and every event asks for dozens of objects.
+    bool ReadQuestObject(const UObject* Object, int32& ObjectIndex, const UClass*& ObjectClass)
+    {
+        bool bRead = false;
+        ++GGuardedNativeCallDepth;
+        __try
+        {
+            ObjectIndex = *(const volatile int32*)&Object->Index;
+            ObjectClass = *(const UClass* const volatile*)&Object->Class;
+            bRead = true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+        }
+        --GGuardedNativeCallDepth;
+        return bRead;
+    }
+
     bool IsLiveQuestObject(const UObject* Object)
     {
         auto MutableObject = const_cast<UObject*>(Object);
-        if (!MutableObject || !SDK::MemReadable(MutableObject, sizeof(UObject)))
+        int32 ObjectIndex = -1, ClassIndex = -1;
+        const UClass* ObjectClass = nullptr;
+        const UClass* ClassOfClass = nullptr;
+        if (!MutableObject || !ReadQuestObject(MutableObject, ObjectIndex, ObjectClass))
             return false;
 
-        const int32 ObjectIndex = MutableObject->Index;
         if (ObjectIndex < 0 || ObjectIndex >= TUObjectArray::Num())
             return false;
 
         auto Item = TUObjectArray::GetItemByIndex(ObjectIndex);
         constexpr int32 InvalidObjectFlags = 0x20;
         return Item && Item->GetObject() == MutableObject &&
-            !(Item->GetFlags() & InvalidObjectFlags) && MutableObject->Class &&
-            SDK::MemReadable(MutableObject->Class, sizeof(UClass));
+            !(Item->GetFlags() & InvalidObjectFlags) && ObjectClass &&
+            ReadQuestObject((const UObject*)ObjectClass, ClassIndex, ClassOfClass);
     }
 
     bool IsQuestStatDispatchReady(AActor* PlayerController, long long StatEvent, bool bLogFailure)
@@ -619,6 +642,50 @@ namespace
         return IsLiveQuestObject(Pawn) ? Pawn->Cast<AFortPlayerPawnAthena>() : nullptr;
     }
 
+    // The hot spots of this match, which are in gold on the map.
+    std::vector<FGameplayTag> GHotSpots;
+
+    // The game marks them in what it tells the players, but nothing on this server picks them.
+    void PickHotSpot()
+    {
+        GHotSpots.clear();
+        auto GameState = (AFortGameStateAthena*)UWorld::GetWorld()->GameState;
+        if (!IsLiveQuestObject(GameState) || !GameState->HasGoldenPoiLocationTags())
+        {
+            QuestReporter::Log("Hot spots: this version keeps them somewhere else, so there are none");
+            return;
+        }
+
+        auto& Marked = GameState->GoldenPoiLocationTags;
+        if (Marked.GameplayTags.Num() == 0)
+        {
+            std::vector<FGameplayTag> Places;
+            for (const auto& Spot : GSpots)
+            {
+                for (const auto& Place : Spot.Places)
+                {
+                    const std::string Name = Place.Tag.TagName.ToString().c_str();
+                    const bool bKnown = std::any_of(Places.begin(), Places.end(),
+                        [&](const FGameplayTag& Tag) { return Tag.TagName == Place.Tag.TagName; });
+                    if (!bKnown && Name.starts_with("Athena.Location.POI."))
+                        Places.push_back(Place.Tag);
+                }
+            }
+            if (Places.empty())
+                return;
+
+            LARGE_INTEGER Now{};
+            QueryPerformanceCounter(&Now);
+            Marked.GameplayTags.Add(Places[(size_t)Now.QuadPart % Places.size()], FGameplayTag::Size());
+        }
+
+        for (int i = 0; i < Marked.GameplayTags.Num(); i++)
+        {
+            GHotSpots.push_back(Marked.GameplayTags.Get(i, FGameplayTag::Size()));
+            QuestReporter::Log("Hot spot: " + std::string(GHotSpots.back().TagName.ToString().c_str()));
+        }
+    }
+
     // Tags with memory of their own. A plain copy shares it with the original, which breaks when adding.
     struct FOwnedTags
     {
@@ -645,8 +712,14 @@ namespace
 
         void AddPlaces(AActor* Actor)
         {
+            static const auto HotSpotTag = MakeTag(L"Athena.Location.POI.Golden");
             for (const auto& Tag : GetPlaces(Actor))
+            {
                 Add(Tag);
+                if (std::any_of(GHotSpots.begin(), GHotSpots.end(),
+                    [&](const FGameplayTag& HotSpot) { return HotSpot.TagName == Tag.TagName; }))
+                    Add(HotSpotTag);
+            }
         }
     };
 
@@ -1110,7 +1183,12 @@ void UFortQuestManager::SendStatEvent__Internal(AActor* PlayerController, long l
     }
     AddCosmetics(OwnSourceTags, (AFortPlayerControllerAthena*)PlayerController);
     if (IsLiveQuestObject(TargetObject) && TargetObject->IsA<AFortPlayerPawnAthena>())
+    {
+        static const auto InsideSafeZoneTag = MakeTag(L"Gameplay.InsideSafeZone");
         OwnTargetTags.AddPlaces((AActor*)TargetObject);
+        if (!IsInStorm((AFortPlayerPawnAthena*)TargetObject))
+            OwnTargetTags.Add(InsideSafeZoneTag);
+    }
     TargetTags = OwnTargetTags.Tags;
     SourceTags = OwnSourceTags.Tags;
 
@@ -1752,6 +1830,702 @@ static void SendDestroyed()
     }
 }
 
+// The game's own damage, trap, marker and other events weren't found in this version, so these send them.
+
+// The tags of something in the world.
+static void AddTagsOf(FOwnedTags& Tags, AActor* Actor)
+{
+    auto Interface = IsLiveQuestObject(Actor)
+        ? (IGameplayTagAssetInterface*)Actor->GetInterface(IGameplayTagAssetInterface::StaticClass()) : nullptr;
+    if (!Interface)
+        return;
+
+    FOwnedTags Owned;
+    auto GetOwnedGameplayTags = (void(*)(IGameplayTagAssetInterface*, FGameplayTagContainer*))Interface->Vft[0x2];
+    GetOwnedGameplayTags(Interface, &Owned.Tags);
+    Tags.Tags.AppendTags(Owned.Tags);
+}
+
+static void AddTagsOf(FOwnedTags& Tags, const UObject* ItemDefinition)
+{
+    auto Item = IsLiveQuestObject(ItemDefinition) ? ItemDefinition->Cast<UFortItemDefinition>() : nullptr;
+    if (Item && Item->HasGameplayTags())
+        Tags.Tags.AppendTags(Item->GameplayTags);
+}
+
+static std::string GetTagNames(const FGameplayTagContainer& Tags)
+{
+    std::string Names;
+    for (int i = 0; i < Tags.GameplayTags.Num(); i++)
+        Names += (i ? ", " : "") + std::string(Tags.GameplayTags.Get(i, FGameplayTag::Size()).TagName.ToString().c_str());
+    return Names.empty() ? "no tags" : Names;
+}
+
+static bool HasSameTags(const FGameplayTagContainer& A, const FGameplayTagContainer& B)
+{
+    return A.GameplayTags.Num() == B.GameplayTags.Num() && A.HasAll(B);
+}
+
+// What is in the log already, so that it says every kind of thing once.
+static std::unordered_set<std::string> GLoggedEvents;
+
+static void SendAndLog(AFortPlayerControllerAthena* PlayerController, long long StatEvent, int32 Count, UObject* Target,
+    const FGameplayTagContainer& TargetTags, const FGameplayTagContainer& SourceTags, const std::string& What)
+{
+    const int Before = GProgressCount;
+    UFortQuestManager::TrySendStatEvent(PlayerController, StatEvent, Count, true, Target, TargetTags, SourceTags);
+
+    std::string Text = What + " (" + GetTagNames(TargetTags) + ")";
+    if (SourceTags.GameplayTags.Num() > 0)
+        Text += " with " + GetTagNames(SourceTags);
+    if (GLoggedEvents.size() < 300 && GLoggedEvents.insert(Text).second)
+        QuestReporter::Log(GetQuestPlayerName(PlayerController) + " " + Text + ", counted for " +
+            std::to_string(GProgressCount - Before) + " challenges");
+}
+
+static bool IsMatchOn()
+{
+    return !bHasQueueStatEvent && GUI::gsStatus.load(std::memory_order_acquire) == StartedMatch;
+}
+
+// ---- damage ----
+
+// Damage that wasn't sent yet. Every pellet and bullet is a hit, and an event for each would be slow.
+struct FDamage
+{
+    TWeakObjectPtr<AFortPlayerControllerAthena> PlayerController;
+    TWeakObjectPtr<AFortPlayerPawnAthena> Victim;
+    bool bPlayer = false;
+    double Amount = 0;
+    std::unique_ptr<FOwnedTags> TargetTags, SourceTags;
+};
+static std::vector<FDamage> GDamage;
+static double GNextDamageMs = 0;
+
+// Everyone in the match, with how much each attacker had done to them when it was last looked at.
+struct FVictim
+{
+    TWeakObjectPtr<AFortPlayerPawnAthena> Pawn;
+    std::unordered_map<AActor*, long long> Done;
+    float Health = 0;
+};
+static std::unordered_map<AFortPlayerPawnAthena*, FVictim> GVictims;
+
+static void AddDamage(FDamage&& Damage)
+{
+    for (auto& Known : GDamage)
+    {
+        if (Known.PlayerController.Get() == Damage.PlayerController.Get() && Known.bPlayer == Damage.bPlayer &&
+            Known.Victim.Get() == Damage.Victim.Get() && HasSameTags(Known.TargetTags->Tags, Damage.TargetTags->Tags) &&
+            HasSameTags(Known.SourceTags->Tags, Damage.SourceTags->Tags))
+        {
+            Known.Amount += Damage.Amount;
+            return;
+        }
+    }
+    GDamage.push_back(std::move(Damage));
+}
+
+// The player behind what did the damage, or nullptr for bots, falling and the storm.
+static AFortPlayerControllerAthena* GetAttacker(AActor* Causer)
+{
+    for (int i = 0; i < 3 && IsLiveQuestObject(Causer); i++)
+    {
+        if (auto PlayerController = Causer->Cast<AFortPlayerControllerAthena>())
+            return GetQuestPlayerName(PlayerController).empty() ? nullptr : PlayerController;
+
+        auto Pawn = Causer->Cast<AFortPlayerPawnAthena>();
+        Causer = Pawn ? Pawn->Controller : Causer->Owner;
+    }
+    return nullptr;
+}
+
+static int GetTeam(AFortPlayerControllerAthena* PlayerController)
+{
+    auto PlayerState = GetQuestPlayerState(PlayerController);
+    return PlayerState && PlayerState->HasTeamIndex() ? PlayerState->TeamIndex : -1;
+}
+
+static void AddWeaponTags(FOwnedTags& Tags, AActor* Weapon)
+{
+    auto Held = IsLiveQuestObject(Weapon) ? Weapon->Cast<AFortWeapon>() : nullptr;
+    if (Held)
+        AddTagsOf(Tags, (const UObject*)Held->WeaponData);
+}
+
+// The weapon behind a hit, for challenges that want a certain kind. The game's own tags don't always say it.
+static void AddMissingWeaponTags(FOwnedTags& Tags, AFortPlayerControllerAthena* PlayerController, AActor* Causer)
+{
+    const std::string Names = GetTagNames(Tags.Tags);
+    const auto Has = [&](const char* Part) { return Names.find(Part) != std::string::npos; };
+    if (Has("Weapon.") || Has("weapon."))
+        return;
+
+    if (IsLiveQuestObject(Causer) && Causer->Cast<AFortWeapon>())
+    {
+        AddWeaponTags(Tags, Causer);
+        return;
+    }
+
+    // These hurt without the weapon in the player's hands.
+    if (Has("Trap") || Has("Vehicle") || Has("Explosive"))
+        return;
+    if (auto Pawn = GetPawn(PlayerController))
+        AddWeaponTags(Tags, Pawn->CurrentWeapon);
+}
+
+static void AddPlayerDamage(AFortPlayerControllerAthena* PlayerController, AFortPlayerPawnAthena* Victim,
+    long long Amount, const FGameplayTagContainer& SourceTags, AActor* Causer)
+{
+    auto VictimState = Victim->PlayerState && IsLiveQuestObject(Victim->PlayerState)
+        ? Victim->PlayerState->Cast<AFortPlayerStateAthena>() : nullptr;
+    const int Team = GetTeam(PlayerController);
+    if (GetPawn(PlayerController) == Victim || (VictimState && VictimState->HasTeamIndex() && VictimState->TeamIndex == Team))
+        return;
+
+    FDamage Damage{ PlayerController, Victim, true, (double)Amount, std::make_unique<FOwnedTags>(),
+        std::make_unique<FOwnedTags>(SourceTags) };
+    AddTagsOf(*Damage.TargetTags, (AActor*)Victim);
+
+    // The event looks at where the attacker is. Where the other one is has to be known now, before they are gone.
+    static const auto InsideSafeZoneTag = MakeTag(L"Gameplay.InsideSafeZone");
+    static const auto GlidingTag = MakeTag(L"Quest.Metadata.IsGliding");
+    Damage.TargetTags->AddPlaces(Victim);
+    if (!IsInStorm(Victim))
+        Damage.TargetTags->Add(InsideSafeZoneTag);
+    if (Victim->HasbIsParachuteOpen() && Victim->bIsParachuteOpen)
+        Damage.TargetTags->Add(GlidingTag);
+
+    AddMissingWeaponTags(*Damage.SourceTags, PlayerController, Causer);
+
+    // Challenges to hit someone from above or below. A floor is 384 high, so half of one is more than a jump on a box.
+    static const auto AboveTag = MakeTag(L"DamageDone.Above");
+    static const auto BelowTag = MakeTag(L"DamageDone.Below");
+    auto Pawn = GetPawn(PlayerController);
+    if (Pawn && !Damage.SourceTags->Tags.HasTag(AboveTag) && !Damage.SourceTags->Tags.HasTag(BelowTag))
+    {
+        const double Higher = Pawn->K2_GetActorLocation().Z - Victim->K2_GetActorLocation().Z;
+        if (std::abs(Higher) >= 192)
+            Damage.SourceTags->Add(Higher > 0 ? AboveTag : BelowTag);
+    }
+    AddDamage(std::move(Damage));
+}
+
+// The game keeps a list with every pawn of who damaged it, how much and with what.
+static void CollectDamage()
+{
+    if (!UFortQuestManager::CanReadDamage())
+        return;
+
+    for (auto It = GVictims.begin(); It != GVictims.end();)
+    {
+        auto& Victim = It->second;
+        auto Pawn = Victim.Pawn.Get();
+        if (!IsLiveQuestObject(Pawn))
+        {
+            It = GVictims.erase(It);
+            continue;
+        }
+        ++It;
+
+        std::unordered_map<AActor*, long long> Done;
+        auto& Damagers = Pawn->Damagers;
+        for (int i = 0; i < Damagers.Num(); i++)
+            Done[Damagers[i].DamageCauser] += (std::max)(0, Damagers[i].DamageAmount);
+
+        for (const auto& [Causer, Amount] : Done)
+        {
+            const auto Known = Victim.Done.find(Causer);
+            const long long Added = Amount - (Known == Victim.Done.end() ? 0 : Known->second);
+            if (Added <= 0 || Added > 10000)
+                continue;
+
+            auto PlayerController = GetAttacker(Causer);
+            if (!PlayerController)
+                continue;
+
+            // The last one in the list has the tags of the last hit.
+            for (int i = Damagers.Num() - 1; i >= 0; i--)
+            {
+                if (Damagers[i].DamageCauser == Causer)
+                {
+                    AddPlayerDamage(PlayerController, Pawn, Added, Damagers[i].SourceTags, Causer);
+                    break;
+                }
+            }
+        }
+
+        // To see in the log if that list isn't what it seems to be.
+        const float Health = Pawn->GetHealth() + Pawn->GetShield();
+        static bool bLoggedLoss = false;
+        if (!bLoggedLoss && Damagers.Num() == 0 && Health < Victim.Health - 1 && !IsInStorm(Pawn))
+        {
+            bLoggedLoss = true;
+            QuestReporter::Log("Someone lost " + std::to_string((int)(Victim.Health - Health)) +
+                " health and the game doesn't say through whom (normal for falling)");
+        }
+        Victim.Health = Health;
+        Victim.Done = std::move(Done);
+    }
+}
+
+static void FindVictims()
+{
+    for (auto PlayerState : GetOthersAlive(nullptr))
+    {
+        auto Controller = PlayerState->Owner;
+        auto PlayerController = IsLiveQuestObject(Controller) ? Controller->Cast<AFortPlayerControllerAthena>() : nullptr;
+        auto Pawn = PlayerController ? GetPawn(PlayerController) : nullptr;
+        if (!Pawn || (GVictims.contains(Pawn) && GVictims[Pawn].Pawn.Get() == Pawn))
+            continue;
+
+        FVictim Victim{ Pawn };
+        Victim.Health = Pawn->GetHealth() + Pawn->GetShield();
+        if (UFortQuestManager::CanReadDamage())
+        {
+            // From before it was looked at, such as on the starting island.
+            for (int i = 0; i < Pawn->Damagers.Num(); i++)
+                Victim.Done[Pawn->Damagers[i].DamageCauser] += (std::max)(0, Pawn->Damagers[i].DamageAmount);
+        }
+        GVictims[Pawn] = std::move(Victim);
+    }
+}
+
+bool UFortQuestManager::CanReadDamage()
+{
+    static const bool bCanRead = []
+        {
+            auto Struct = FindObject<UStruct>(L"/Script/FortniteGame.DamagerInfo");
+            const bool bSame = AFortPlayerPawnAthena::GetDefaultObj()->HasDamagers() &&
+                (!Struct || Struct->GetPropertiesSize() == sizeof(FDamagerInfo));
+            QuestReporter::Log(bSame ? "Damage is read from the game's list of who damaged whom"
+                : "The game's list of who damaged whom looks different, so damage doesn't count");
+            return bSame;
+        }();
+    return bCanRead && !bHasQueueStatEvent;
+}
+
+void UFortQuestManager::AddStructureDamage(AFortPlayerControllerAthena* PlayerController, ABuildingSMActor* Building,
+    float Amount, const FGameplayTagContainer& DamageTags, AActor* Weapon)
+{
+    if (!IsMatchOn() || !IsLiveQuestObject(PlayerController) || !IsLiveQuestObject(Building) || !Building->bPlayerPlaced)
+        return;
+
+    // Only what opponents built.
+    const int Team = GetTeam(PlayerController);
+    if ((Building->HasTeamIndex() && Building->TeamIndex == Team) || (Building->HasTeam() && Building->Team == Team))
+        return;
+
+    const double Done = (std::min)(Amount, Building->GetHealth());
+    if (!(Done > 0) || GetQuestPlayerName(PlayerController).empty())
+        return;
+
+    static const auto BuildingTag = MakeTag(L"DamageDone.Building");
+    FDamage Damage{ PlayerController, nullptr, false, Done, std::make_unique<FOwnedTags>(),
+        std::make_unique<FOwnedTags>(DamageTags) };
+    AddTagsOf(*Damage.TargetTags, (AActor*)Building);
+    AddWeaponTags(*Damage.SourceTags, Weapon);
+    Damage.SourceTags->Add(BuildingTag);
+    AddDamage(std::move(Damage));
+}
+
+static void SendDamage(bool bNow)
+{
+    if (GDamage.empty() || (!bNow && GetTimeMs() < GNextDamageMs))
+        return;
+    GNextDamageMs = GetTimeMs() + 500;
+
+    std::vector<FDamage> All;
+    All.swap(GDamage);
+    for (auto& Damage : All)
+    {
+        auto PlayerController = Damage.PlayerController.Get();
+        const int Amount = (int)std::lround(Damage.Amount);
+        if (!IsLiveQuestObject(PlayerController) || Amount <= 0)
+            continue;
+
+        auto Victim = Damage.Victim.Get();
+        SendAndLog(PlayerController, EFortQuestObjectiveStatEvent::GetDamage(), Amount,
+            IsLiveQuestObject(Victim) ? Victim : nullptr, Damage.TargetTags->Tags, Damage.SourceTags->Tags,
+            Damage.bPlayer ? "damaged a player" : "damaged a structure");
+        if (!Damage.bPlayer || !EFortQuestObjectiveStatEvent::HasSquadDamage())
+            continue;
+
+        // Squad challenges count what everyone in the squad does.
+        const int Team = GetTeam(PlayerController);
+        for (auto& Connection : ((UNetDriver*)UWorld::GetWorld()->NetDriver)->ClientConnections)
+        {
+            auto Member = Connection ? (AFortPlayerControllerAthena*)Connection->PlayerController : nullptr;
+            if (IsLiveQuestObject(Member) && (Member == PlayerController || (Team >= 0 && GetTeam(Member) == Team)))
+                UFortQuestManager::TrySendStatEvent(Member, EFortQuestObjectiveStatEvent::GetSquadDamage(), Amount, true,
+                    nullptr, Damage.TargetTags->Tags);
+        }
+    }
+}
+
+// ---- supply drops in the air ----
+
+// Whether one is still coming down shows a moment later.
+struct FDropDamage
+{
+    TWeakObjectPtr<AFortPlayerControllerAthena> PlayerController;
+    TWeakObjectPtr<AActor> Drop;
+    double Z = 0, Amount = 0, CheckMs = 0;
+};
+static std::vector<FDropDamage> GDropDamage;
+
+void UFortQuestManager::AddDropDamage(AFortPlayerControllerAthena* PlayerController, AActor* Drop, float Amount)
+{
+    if (!IsMatchOn() || !(Amount > 0) || !IsLiveQuestObject(PlayerController) || !IsLiveQuestObject(Drop) ||
+        std::string(Drop->Class->Name.ToString().c_str()).find("SupplyDrop") == std::string::npos ||
+        GetQuestPlayerName(PlayerController).empty())
+        return;
+
+    for (auto& Known : GDropDamage)
+    {
+        if (Known.PlayerController.Get() == PlayerController && Known.Drop.Get() == Drop)
+        {
+            Known.Amount += Amount;
+            return;
+        }
+    }
+    GDropDamage.push_back({ PlayerController, Drop, (double)Drop->K2_GetActorLocation().Z, (double)Amount, GetTimeMs() + 400 });
+}
+
+static void SendDropDamage()
+{
+    static const auto FallingTag = MakeTag(L"Athena.Quests.SupplyDropIsFalling");
+    for (size_t i = 0; i < GDropDamage.size();)
+    {
+        if (GetTimeMs() < GDropDamage[i].CheckMs)
+        {
+            i++;
+            continue;
+        }
+
+        const auto Damage = GDropDamage[i];
+        GDropDamage.erase(GDropDamage.begin() + i);
+        auto PlayerController = Damage.PlayerController.Get();
+        auto Drop = Damage.Drop.Get();
+        if (!IsLiveQuestObject(PlayerController))
+            continue;
+
+        FOwnedTags TargetTags, SourceTags;
+        if (IsLiveQuestObject(Drop))
+        {
+            AddTagsOf(TargetTags, Drop);
+            if (Damage.Z - Drop->K2_GetActorLocation().Z < 5 && !TargetTags.Tags.HasTag(FallingTag))
+                continue;
+        }
+        TargetTags.Add(FallingTag);
+        SendAndLog(PlayerController, EFortQuestObjectiveStatEvent::GetDamage(), (int)std::lround(Damage.Amount), nullptr,
+            TargetTags.Tags, SourceTags.Tags, "damaged a falling supply drop");
+    }
+}
+
+// ---- the horde at Retail Row ----
+
+struct FHordeMember
+{
+    TWeakObjectPtr<AActor> Pawn;
+    TWeakObjectPtr<AFortPlayerControllerAthena> LastAttacker;
+    std::unordered_map<AActor*, long long> Done;
+    double LastHitMs = 0;
+};
+static std::unordered_map<AActor*, FHordeMember> GHorde;
+
+static bool CanReadHorde()
+{
+    static const bool bCanRead = []
+        {
+            // The list of who damaged whom has to be one that every pawn has, not only players.
+            auto PawnClass = FindClass("FortPawn");
+            return FindClass("FortAIPawn") && PawnClass && PawnClass->GetProperty("Damagers");
+        }();
+    return bCanRead && UFortQuestManager::CanReadDamage();
+}
+
+static void SendHordeKill(AFortPlayerControllerAthena* PlayerController, AActor* Pawn)
+{
+    static const auto HordeTag = MakeTag(L"Pawn.Athena.NPC.Deimos");
+    if (!IsLiveQuestObject(PlayerController))
+        return;
+
+    FOwnedTags TargetTags, SourceTags;
+    TargetTags.Add(HordeTag);
+    if (auto Own = GetPawn(PlayerController))
+        AddWeaponTags(SourceTags, Own->CurrentWeapon);
+    SendAndLog(PlayerController, EFortQuestObjectiveStatEvent::GetKill(), 1, IsLiveQuestObject(Pawn) ? Pawn : nullptr,
+        TargetTags.Tags, SourceTags.Tags, "eliminated a member of the horde");
+}
+
+static void WatchHorde()
+{
+    static double NextSearchMs = 0;
+    if (!CanReadHorde())
+        return;
+
+    if (GetTimeMs() >= NextSearchMs)
+    {
+        NextSearchMs = GetTimeMs() + 1000;
+        static const auto HordeTag = MakeTag(L"Pawn.Athena.NPC.Deimos");
+        static const auto PawnClass = FindClass("FortAIPawn");
+        TArray<AActor*> Pawns;
+        Utils::GetAll(PawnClass, Pawns);
+        for (int i = 0; i < Pawns.Num(); i++)
+        {
+            auto Pawn = Pawns[i];
+            if (!IsLiveQuestObject(Pawn) || (GHorde.contains(Pawn) && GHorde[Pawn].Pawn.Get() == Pawn))
+                continue;
+
+            FOwnedTags Tags;
+            AddTagsOf(Tags, Pawn);
+            if (!Tags.Tags.HasTag(HordeTag) || ((AFortPlayerPawnAthena*)Pawn)->GetHealth() <= 0)
+                continue;
+
+            if (GHorde.empty())
+                QuestReporter::Log("The horde is here: " + std::string(Pawn->Class->Name.ToString().c_str()));
+            GHorde[Pawn] = FHordeMember{ Pawn };
+        }
+        if (Pawns.Num() > 0)
+            Pawns.Free();
+    }
+
+    for (auto It = GHorde.begin(); It != GHorde.end();)
+    {
+        auto& Member = It->second;
+        auto Pawn = Member.Pawn.Get();
+        const bool bGone = !IsLiveQuestObject(Pawn);
+        if (!bGone)
+        {
+            auto& Damagers = ((AFortPlayerPawnAthena*)Pawn)->Damagers;
+            for (int i = 0; i < Damagers.Num(); i++)
+            {
+                auto& Done = Member.Done[Damagers[i].DamageCauser];
+                if (Damagers[i].DamageAmount <= Done)
+                    continue;
+
+                Done = Damagers[i].DamageAmount;
+                if (auto PlayerController = GetAttacker(Damagers[i].DamageCauser))
+                {
+                    Member.LastAttacker = PlayerController;
+                    Member.LastHitMs = GetTimeMs();
+                }
+            }
+        }
+
+        if (!bGone && ((AFortPlayerPawnAthena*)Pawn)->GetHealth() > 0)
+        {
+            ++It;
+            continue;
+        }
+
+        // They also go away without anyone, such as when their rift is destroyed.
+        auto PlayerController = GetTimeMs() - Member.LastHitMs < 2000 ? Member.LastAttacker.Get() : nullptr;
+        It = GHorde.erase(It);
+        SendHordeKill(PlayerController, bGone ? nullptr : Pawn);
+    }
+}
+
+// ---- reviving, traps and markers ----
+
+void UFortQuestManager::SendRevive(AActor* Reviver, AFortPlayerPawnAthena* Revived)
+{
+    if (!IsMatchOn() || !IsLiveQuestObject(Reviver) || !IsLiveQuestObject(Revived))
+        return;
+
+    auto PlayerController = Reviver->Cast<AFortPlayerControllerAthena>();
+    if (!PlayerController || GetPawn(PlayerController) == Revived || GetQuestPlayerName(PlayerController).empty())
+        return;
+
+    // One revive can be noticed in two places.
+    static std::unordered_map<AFortPlayerPawnAthena*, double> LastMs;
+    const double Now = GetTimeMs();
+    if (LastMs.contains(Revived) && Now - LastMs[Revived] < 6000)
+        return;
+    LastMs[Revived] = Now;
+
+    FOwnedTags TargetTags;
+    AddTagsOf(TargetTags, (AActor*)Revived);
+    SendAndLog(PlayerController, EFortQuestObjectiveStatEvent::GetRevivePlayer(), 1, Revived, TargetTags.Tags, {},
+        "revived a player");
+}
+
+void UFortQuestManager::SendTrap(AFortPlayerControllerAthena* PlayerController, const UObject* ItemDefinition, AActor* Trap)
+{
+    if (!IsMatchOn() || !IsLiveQuestObject(PlayerController))
+        return;
+
+    FOwnedTags TargetTags;
+    AddTagsOf(TargetTags, ItemDefinition);
+    AddTagsOf(TargetTags, Trap);
+    SendAndLog(PlayerController, EFortQuestObjectiveStatEvent::GetPlaceTrap(), 1, IsLiveQuestObject(Trap) ? Trap : nullptr,
+        TargetTags.Tags, {}, "placed a trap");
+}
+
+// An object that a marker request points to, whatever kind of pointer it is.
+static UObject* GetMarked(const UStruct* Struct, uint8* Request, const char* Name)
+{
+    const auto Prop = Struct->GetProperty(Name);
+    if (!Prop || GetFromOffset<uint32>(Prop, Offsets::ElementSize) != sizeof(void*))
+        return nullptr;
+
+    const auto Offset = GetFromOffset<uint32>(Prop, Offsets::Offset_Internal);
+    const std::string Kind = VersionInfo.FortniteVersion < 12.10 ? Prop->Class->Name.ToString().c_str() : "";
+    auto Object = Kind.find("Weak") != std::string::npos
+        ? (UObject*)GetFromOffset<TWeakObjectPtr<UObject>>(Request, Offset).Get()
+        : GetFromOffset<UObject*>(Request, Offset);
+    return IsLiveQuestObject(Object) ? Object : nullptr;
+}
+
+void UFortQuestManager::SendMarker(AFortPlayerControllerAthena* PlayerController, uint8* Request)
+{
+    if (!IsMatchOn() || !Request || !IsLiveQuestObject(PlayerController))
+        return;
+
+    static auto Struct = FindObject<UStruct>(L"/Script/FortniteGame.FortClientMarkerRequest");
+    if (!Struct)
+        return;
+
+    auto Marked = GetMarked(Struct, Request, "MarkedActor");
+    auto Definition = GetMarked(Struct, Request, "ItemDefinition");
+    auto Actor = Marked ? Marked->Cast<AActor>() : nullptr;
+    if (auto Pickup = Actor ? Actor->Cast<AFortPickupAthena>() : nullptr)
+        Definition = (UObject*)Pickup->PrimaryPickupItemEntry.ItemDefinition;
+
+    if (!Actor && !IsLiveQuestObject(Definition))
+    {
+        // Just a spot on the ground, or this version calls it something else.
+        static bool bLogged = false;
+        if (!bLogged && VersionInfo.FortniteVersion < 12.10)
+        {
+            bLogged = true;
+            std::string Names;
+            int Guard = 0;
+            for (const UField* Prop = Struct->GetChildren(); Prop && Guard++ < 50; Prop = Prop->GetNext())
+                Names += (Names.empty() ? "" : ", ") + std::string(Prop->GetName().ToString().c_str());
+            QuestReporter::Log("A marker without an item. It has " + Names);
+        }
+        return;
+    }
+
+    FOwnedTags TargetTags;
+    AddTagsOf(TargetTags, Actor);
+    AddTagsOf(TargetTags, (const UObject*)Definition);
+    if (auto Item = IsLiveQuestObject(Definition) ? Definition->Cast<UFortItemDefinition>() : nullptr)
+    {
+        static const FGameplayTag Rarities[] = { MakeTag(L"Rarity.Common"), MakeTag(L"Rarity.Uncommon"),
+            MakeTag(L"Rarity.Rare"), MakeTag(L"Rarity.VeryRare"), MakeTag(L"Rarity.SuperRare") };
+        if (Item->HasRarity() && Item->Rarity < std::size(Rarities))
+            TargetTags.Add(Rarities[Item->Rarity]);
+    }
+    SendAndLog(PlayerController, EFortQuestObjectiveStatEvent::GetAthenaMarker(), 1, Actor, TargetTags.Tags, {}, "marked something");
+}
+
+// ---- throwing and using items ----
+
+// Holding a grenade already starts its ability. It is thrown once there is one less of it.
+struct FUsedItem
+{
+    TWeakObjectPtr<AFortPlayerControllerAthena> PlayerController;
+    FGuid Guid;
+    int Count = 0;
+    double UntilMs = 0;
+    std::unique_ptr<FOwnedTags> Tags;
+};
+static std::vector<FUsedItem> GUsedItems;
+
+// How many of an item a player has. Items are gone from the list after the last one.
+static int CountItem(AFortPlayerControllerAthena* PlayerController, FGuid Guid)
+{
+    auto Inventory = PlayerController->WorldInventory;
+    if (!IsLiveQuestObject(Inventory))
+        return 0;
+
+    auto& Entries = Inventory->Inventory.ReplicatedEntries;
+    for (int i = 0; i < Entries.Num(); i++)
+    {
+        auto& Entry = Entries.Get(i, FFortItemEntry::Size());
+        if (Entry.ItemGuid == Guid)
+            return Entry.Count;
+    }
+    return 0;
+}
+
+void UFortQuestManager::WatchAbility(UObject* Owner, UFortGameplayAbility* Ability, UObject* SourceObject)
+{
+    if (!IsMatchOn() || !IsLiveQuestObject(Owner) || !IsLiveQuestObject(Ability))
+        return;
+
+    // Abilities belong to the player state.
+    auto PlayerState = Owner->Cast<AFortPlayerStateAthena>();
+    auto Pawn = PlayerState ? nullptr : Owner->Cast<AFortPlayerPawnAthena>();
+    auto Controller = PlayerState ? PlayerState->Owner : Pawn ? Pawn->Controller : nullptr;
+    auto PlayerController = IsLiveQuestObject(Controller) ? Controller->Cast<AFortPlayerControllerAthena>() : nullptr;
+    if (!PlayerController)
+        return;
+
+    auto Tags = std::make_unique<FOwnedTags>();
+    if (Ability->HasAbilityTags())
+        Tags->Tags.AppendTags(Ability->AbilityTags);
+    AddWeaponTags(*Tags, (AActor*)(IsLiveQuestObject(SourceObject) ? SourceObject->Cast<AFortWeapon>() : nullptr));
+
+    bool bCounts = false;
+    for (int i = 0; i < Tags->Tags.GameplayTags.Num() && !bCounts; i++)
+        bCounts = std::string(Tags->Tags.GameplayTags.Get(i, FGameplayTag::Size()).TagName.ToString().c_str())
+            .starts_with("Athena.Quests.Ability");
+
+    auto Weapon = IsLiveQuestObject(SourceObject) ? SourceObject->Cast<AFortWeapon>() : nullptr;
+    if (!bCounts)
+    {
+        // To find out where the tag is if it isn't in one of those places.
+        const std::string Name = Ability->Class->Name.ToString().c_str();
+        if ((Name.find("Grenade") != std::string::npos || Name.find("Throw") != std::string::npos ||
+            Name.find("Consum") != std::string::npos) && GLoggedEvents.insert(Name).second)
+            QuestReporter::Log(GetQuestPlayerName(PlayerController) + " used " + Name + " (" + GetTagNames(Tags->Tags) +
+                "), which no challenge can count");
+        return;
+    }
+
+    const int Count = Weapon ? CountItem(PlayerController, Weapon->ItemEntryGuid) : 0;
+    if (Count <= 0 || (PlayerController->HasbInfiniteAmmo() && PlayerController->bInfiniteAmmo))
+    {
+        SendAndLog(PlayerController, EFortQuestObjectiveStatEvent::GetAbility(), 1, nullptr, Tags->Tags, {}, "used an item");
+        return;
+    }
+
+    for (auto& Used : GUsedItems)
+    {
+        if (Used.PlayerController.Get() == PlayerController && Used.Guid == Weapon->ItemEntryGuid)
+        {
+            Used.UntilMs = GetTimeMs() + 15000;
+            return;
+        }
+    }
+    GUsedItems.push_back({ PlayerController, Weapon->ItemEntryGuid, Count, GetTimeMs() + 15000, std::move(Tags) });
+}
+
+static void SendUsedItems()
+{
+    for (size_t i = 0; i < GUsedItems.size();)
+    {
+        auto& Used = GUsedItems[i];
+        auto PlayerController = Used.PlayerController.Get();
+        const bool bLive = IsLiveQuestObject(PlayerController);
+        const int Count = bLive ? CountItem(PlayerController, Used.Guid) : 0;
+        if (bLive && Count >= Used.Count && GetTimeMs() < Used.UntilMs)
+        {
+            i++;
+            continue;
+        }
+
+        if (bLive && Count < Used.Count)
+            SendAndLog(PlayerController, EFortQuestObjectiveStatEvent::GetAbility(), Used.Count - Count, nullptr,
+                Used.Tags->Tags, {}, "used an item");
+        GUsedItems.erase(GUsedItems.begin() + i);
+    }
+}
+
 // Who already got the events for the end of their match.
 static std::unordered_set<std::string> GFinishedPlayers;
 
@@ -1791,6 +2565,13 @@ void UFortQuestManager::SaveProgress(AFortPlayerControllerAthena* PlayerControll
     const std::string PlayerName = GetQuestPlayerName(PlayerController);
     if (PlayerName.empty())
         return;
+
+    // The hit that ended the match counts too.
+    if (!bHasQueueStatEvent)
+    {
+        CollectDamage();
+        SendDamage(true);
+    }
 
     // The game sends these itself if its own events are used.
     if (!bHasQueueStatEvent && GFinishedPlayers.insert(PlayerName).second)
@@ -1899,6 +2680,7 @@ void UFortQuestManager::TickProgress(UWorld* World, UNetDriver* Driver)
     static double NextLandmarksMs = 0;
     static int LandmarkReads = 0;
     static int SlowFrames = 0;
+    static bool bPickedHotSpot = false;
     static std::unordered_map<UObject*, FWatchedPlayer> WatchedPlayers;
 
     const double Now = GetTimeMs();
@@ -1916,6 +2698,14 @@ void UFortQuestManager::TickProgress(UWorld* World, UNetDriver* Driver)
         GDamagedBuildings.clear();
         GDestroyedNames.clear();
         GDestroyedBuildings.clear();
+        GDamage.clear();
+        GVictims.clear();
+        GDropDamage.clear();
+        GHorde.clear();
+        GHotSpots.clear();
+        bPickedHotSpot = false;
+        GUsedItems.clear();
+        GLoggedEvents.clear();
         WatchedPlayers.clear();
         GLockedQuests.clear();
         GLandmarks.clear();
@@ -1945,11 +2735,19 @@ void UFortQuestManager::TickProgress(UWorld* World, UNetDriver* Driver)
     GChallengeEvents = 0;
 
     SendDestroyed();
+    if (Status == StartedMatch || Status == Ended)
+    {
+        CollectDamage();
+        SendDamage(Status == Ended);
+        SendDropDamage();
+        SendUsedItems();
+    }
 
     if (Status == StartedMatch && Now >= NextWatchMs)
     {
         NextWatchMs = Now + 250;
         GMostAlive = (std::max)(GMostAlive, (int)GetOthersAlive(nullptr).size());
+        FindVictims();
 
         // Once more if the map wasn't ready before.
         static UWorld* LastTriedWorld = nullptr;
@@ -1958,6 +2756,13 @@ void UFortQuestManager::TickProgress(UWorld* World, UNetDriver* Driver)
             LastTriedWorld = World;
             ReadSpots(World);
         }
+
+        if (!bPickedHotSpot && !GSpots.empty())
+        {
+            bPickedHotSpot = true;
+            PickHotSpot();
+        }
+        WatchHorde();
 
         // Again a little later, for parts of the map that weren't loaded yet.
         if (LandmarkReads < 2 && Now >= NextLandmarksMs)

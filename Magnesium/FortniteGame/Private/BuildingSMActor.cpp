@@ -20,7 +20,12 @@ void ABuildingSMActor::OnDamageServer(ABuildingSMActor* Actor, float Damage,
 
     // For challenges to destroy something, which count with any weapon.
     if (InstigatedBy && InstigatedBy->IsA<AFortPlayerControllerAthena>() && Actor->IsA<ABuildingSMActor>())
+    {
         UFortQuestManager::WatchDamaged(Controller, Actor);
+        UFortQuestManager::AddStructureDamage(Controller, Actor, Damage, DamageTags, DamageCauser);
+    }
+    else if (InstigatedBy && InstigatedBy->IsA<AFortPlayerControllerAthena>())
+        UFortQuestManager::AddDropDamage(Controller, Actor, Damage);
 
     if (!InstigatedBy || !Actor->IsA<ABuildingSMActor>() || Actor->bPlayerPlaced ||
         Actor->GetHealth() == 1 || (Actor->HasbAllowResourceDrop() && !Actor->bAllowResourceDrop))
@@ -1276,6 +1281,15 @@ static bool ApplyTrapTeamToNewAttachments(ABuildingSMActor* AttachedActor, AFort
     return bApplied;
 }
 
+// For challenges to place a trap.
+static void SendNewTraps(AFortPlayerControllerAthena* PlayerController, ABuildingSMActor* AttachedActor,
+    int PreviousAttachedActorCount, UFortDecoItemDefinition* ItemDefinition)
+{
+    if (GetAttachedBuildingActorCount(AttachedActor) > PreviousAttachedActorCount)
+        UFortQuestManager::SendTrap(PlayerController, ItemDefinition,
+            AttachedActor->AttachedBuildingActors.Get(PreviousAttachedActorCount));
+}
+
 static UFortDecoItemDefinition* ResolvePlacedDecoDefinition(AFortDecoTool* Tool, uint8 AttachmentType)
 {
     if (!Tool)
@@ -2027,6 +2041,8 @@ void AFortDecoTool::ServerSpawnDeco_(UObject* Context, FFrame& Stack)
         callOG(DecoTool, Stack.GetCurrentNativeFunction(), ServerSpawnDeco, Location, Rotation,
             AttachedActor, InBuildingAttachmentType);
         RestoreLegacyTrapStacks(PlayerController->WorldInventory, ProtectedStacks);
+        SendNewTraps(PlayerController, AttachedActor, PreviousAttachedActorCount,
+            ResolvePlacedDecoDefinition(DecoTool, InBuildingAttachmentType));
         ApplyTrapTeamToNewAttachments(AttachedActor, PlayerState, PreviousAttachedActorCount,
             ResolvePlacedDecoDefinition(DecoTool, InBuildingAttachmentType));
     }
@@ -2146,6 +2162,8 @@ void AFortDecoTool_ContextTrap::ServerSpawnDeco_Implementation(UObject* Context,
                 InBuildingAttachmentType);
         ServerSpawnDeco_ImplementationOG(Context, Stack);
         RestoreLegacyTrapStacks(PlayerController->WorldInventory, ProtectedStacks);
+        SendNewTraps(PlayerController, AttachedActor, PreviousAttachedActorCount,
+            ResolvePlacedDecoDefinition(DecoTool, InBuildingAttachmentType));
         ApplyTrapTeamToNewAttachments(AttachedActor, PlayerState, PreviousAttachedActorCount,
             ResolvePlacedDecoDefinition(DecoTool, InBuildingAttachmentType));
     }

@@ -40,6 +40,7 @@ public:
     UCLASS_COMMON_MEMBERS(UFortGameplayAbility);
 
     DEFINE_PROP(CurrentActivationInfo, FGameplayAbilityActivationInfo);
+    DEFINE_PROP(AbilityTags, FGameplayTagContainer);
     DEFINE_BITFIELD_PROP(bIsActive);
     DEFINE_BITFIELD_PROP(bIsBlockingOtherAbilities);
 
