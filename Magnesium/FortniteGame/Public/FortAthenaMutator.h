@@ -415,6 +415,9 @@ public:
         const UFortPlaylistAthena* Playlist);
     static void Tick(UNetDriver* Driver, float DeltaSeconds);
     static void RequestFoodFightWallDrop();
+    // Turns a modifier on through the game state's own RegisterGameplayModifier.
+    static bool EnsureGameplayModifierActive(AFortGameStateAthena* GameState,
+        UFortGameplayModifierItemDefinition* Modifier);
     static bool TryGetFoodFightRespawnAllowed(const AFortPlayerStateAthena* PlayerState,
         bool& OutAllowed);
     static bool TryGetWaxRespawnAllowed(const AFortPlayerStateAthena* PlayerState,

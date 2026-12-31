@@ -14586,6 +14586,36 @@ void AFortPlayerControllerAthena::InternalPickup(FFortItemEntry* PickupEntry)
             TargetTags.ParentTags.Free();
         };
 
+    if (auto Held = MyFortPawn ? WorldInventory->FindHeldOnePerPlayerItem(
+                PickupEntry->ItemDefinition) : nullptr)
+    {
+        FGuid HeldGuid = Held->ItemEntry.ItemGuid;
+        auto CurrentWeapon = (AFortWeapon*)MyFortPawn->CurrentWeapon;
+        const bool bWasEquipped = CurrentWeapon && CurrentWeapon->ItemEntryGuid == HeldGuid;
+
+        if (!AFortInventory::SpawnPickup(MyFortPawn->K2_GetActorLocation() +
+                    MyFortPawn->GetActorForwardVector() * 70.f + FVector(0, 0, 50), Held->ItemEntry,
+                EFortPickupSourceTypeFlag::GetPlayer(), EFortPickupSpawnSource::GetUnset(),
+                MyFortPawn, -1, true, true, true, nullptr, FinalLoc))
+        {
+            return;
+        }
+        WorldInventory->Remove(HeldGuid);
+
+        bool bForceFocusHandled = false;
+        auto Item = WorldInventory->GiveItem(*PickupEntry, PickupEntry->Count, true, true,
+                &bForceFocusHandled);
+        if (!Item)
+            return;
+        if (bWasEquipped && !bForceFocusHandled && VersionInfo.FortniteVersion >= 3)
+        {
+            ServerExecuteInventoryItem(Item->ItemEntry.ItemGuid);
+            ClientEquipItem(Item->ItemEntry.ItemGuid, true);
+        }
+        _SendStat(PickupEntry->Count);
+        return;
+    }
+
     auto GiveOrSwap = [&]()
         {
             if (ItemCount >= 5 && AFortInventory::IsPrimaryQuickbar(PickupEntry->ItemDefinition))

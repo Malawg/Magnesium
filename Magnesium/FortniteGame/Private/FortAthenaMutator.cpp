@@ -8081,6 +8081,24 @@ void FFortAthenaNativeLTMCompatibility::RequestFoodFightWallDrop()
     GFoodFightWallDropRequested.store(true, std::memory_order_release);
 }
 
+bool FFortAthenaNativeLTMCompatibility::EnsureGameplayModifierActive(
+    AFortGameStateAthena* GameState, UFortGameplayModifierItemDefinition* Modifier)
+{
+    if (!IsLiveObject(GameState) || !IsLiveObject(Modifier))
+        return false;
+
+    // RegisterGameplayModifier is not idempotent, so only register what is known to be missing.
+    switch (FindActiveGameplayModifier(GameState, Modifier))
+    {
+    case EActiveGameplayModifierLookup::Found:
+        return true;
+    case EActiveGameplayModifierLookup::Missing:
+        return InvokeRegisterGameplayModifier(GameState, Modifier);
+    default:
+        return false;
+    }
+}
+
 bool FFortAthenaNativeLTMCompatibility::IsReadyForMatch(AFortGameStateAthena* GameState,
     const UFortPlaylistAthena* Playlist)
 {

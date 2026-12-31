@@ -2182,6 +2182,156 @@ bool UFortWorldItemDefinition::ServerExecute(UFortItem* Item, AFortPlayerControl
         AFortPlayerControllerAthena*))Vft[ServerExecuteVft])(this, Item, Instigator);
 }
 
+static constexpr uint8_t GenericAttributeValueSet = 12; // EFortItemEntryState
+
+static bool HasSavedGadgetCharges(const TArray<FFortItemEntryStateValue>& StateValues)
+{
+    if (!FFortItemEntryStateValue::StaticStruct() || !FFortItemEntryStateValue::HasStateType())
+        return false;
+
+    for (int32 Index = 0; Index < StateValues.Num(); ++Index)
+    {
+        if (StateValues.Get(Index, FFortItemEntryStateValue::Size()).StateType ==
+            GenericAttributeValueSet)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A gadget lists the attributes that make up its charges, fuel or durability in TrackedAttributes. They
+// live in attribute sets on the player's ability system component.
+static bool FindGadgetAttributes(AFortPlayerControllerAthena* PlayerController,
+    const UFortGadgetItemDefinition* Gadget, std::vector<FFortGameplayAttributeData*>& OutAttributes)
+{
+    OutAttributes.clear();
+    if (VersionInfo.EngineVersion >= 4.25 || !Gadget || !Gadget->HasTrackedAttributes() ||
+        !PlayerController || !PlayerController->PlayerState ||
+        !FFortGameplayAttributeData::StaticStruct())
+    {
+        return false;
+    }
+
+    auto PlayerState = PlayerController->PlayerState->Cast<AFortPlayerStateAthena>();
+    auto AbilitySystemComponent = PlayerState ? PlayerState->AbilitySystemComponent : nullptr;
+    if (!AbilitySystemComponent || !AbilitySystemComponent->HasSpawnedAttributes())
+        return false;
+
+    auto& Tracked = Gadget->TrackedAttributes;
+    auto& Sets = AbilitySystemComponent->SpawnedAttributes;
+    for (int32 Index = 0; Index < Tracked.Num(); ++Index)
+    {
+        auto Property = Tracked[Index].Attribute;
+        auto OwnerClass = Property ? (const UClass*)Property->Outer : nullptr;
+        FFortGameplayAttributeData* Data = nullptr;
+        for (int32 SetIndex = 0; OwnerClass && SetIndex < Sets.Num(); ++SetIndex)
+        {
+            auto Set = Sets[SetIndex];
+            if (!Set || !Set->IsA(OwnerClass))
+                continue;
+            Data = GetPtrFromOffset<FFortGameplayAttributeData>(Set, ReadPropertyOffset(
+                        GetFromOffset<uint32>(Property, Offsets::Offset_Internal)));
+            break;
+        }
+        if (!Data)
+        {
+            OutAttributes.clear();
+            return false;
+        }
+        OutAttributes.push_back(Data);
+    }
+    return !OutAttributes.empty();
+}
+
+static bool ReadLiveGadgetCharges(AFortPlayerControllerAthena* PlayerController,
+    const UFortGadgetItemDefinition* Gadget, std::vector<float>& OutValues)
+{
+    std::vector<FFortGameplayAttributeData*> Attributes;
+    if (!FindGadgetAttributes(PlayerController, Gadget, Attributes))
+        return false;
+
+    for (auto Attribute : Attributes)
+        OutValues.push_back(Attribute->BaseValue);
+    return true;
+}
+
+static void RestoreGadgetCharges(AFortPlayerControllerAthena* PlayerController,
+    const UFortGadgetItemDefinition* Gadget, const TArray<float>& Values)
+{
+    std::vector<FFortGameplayAttributeData*> Attributes;
+    if (!FindGadgetAttributes(PlayerController, Gadget, Attributes) ||
+        Values.Num() != static_cast<int32>(Attributes.size()))
+    {
+        return;
+    }
+
+    for (int32 Index = 0; Index < Values.Num(); ++Index)
+    {
+        float Value = Values[Index];
+        if (!std::isfinite(Value))
+            continue;
+
+        auto Attribute = Attributes[Index];
+        Attribute->BaseValue = Value;
+        Attribute->CurrentValue = Value;
+        if (FFortGameplayAttributeData::HasUnclampedBaseValue())
+            Attribute->UnclampedBaseValue = Value;
+        if (FFortGameplayAttributeData::HasUnclampedCurrentValue())
+            Attribute->UnclampedCurrentValue = Value;
+    }
+    PlayerController->PlayerState->ForceNetUpdate();
+}
+
+// Only an entry that is really in this player's inventory may read the player's charges.
+static AFortPlayerControllerAthena* FindGadgetHolder(const FFortItemEntry& Entry,
+    AFortPlayerPawnAthena* Pawn)
+{
+    auto PlayerController = Pawn && Pawn->Controller
+            ? Pawn->Controller->Cast<AFortPlayerControllerAthena>() : nullptr;
+    auto Inventory = PlayerController ? PlayerController->WorldInventory : nullptr;
+    if (!Inventory)
+        return nullptr;
+
+    auto Held = Inventory->Inventory.ReplicatedEntries.Search([&](FFortItemEntry& Candidate)
+        {
+            return Candidate.ItemDefinition == Entry.ItemDefinition &&
+                AreGuidsEqual(Candidate.ItemGuid, Entry.ItemGuid);
+        }, FFortItemEntry::Size());
+    return Held ? PlayerController : nullptr;
+}
+
+// Gadgets name their ability set, attribute set, ability and weapon with soft pointers, and the native
+// item-added path can only apply what is already in memory. Load whatever this gadget itself names.
+static const UFortAbilitySet* LoadGadgetDependencies(const UFortGadgetItemDefinition* Gadget)
+{
+    if (!Gadget)
+        return nullptr;
+
+    const UFortAbilitySet* AbilitySet = Gadget->HasAbilitySet() ? Gadget->AbilitySet.Get() : nullptr;
+    if (AbilitySet)
+        AbilitySet->AddToRoot();
+
+    UClass* AttributeSet = Gadget->HasAttributeSet() ? Gadget->AttributeSet.Get() : nullptr;
+    if (AttributeSet)
+        AttributeSet->AddToRoot();
+
+    UClass* GameplayAbility = Gadget->HasGameplayAbility() ? Gadget->GameplayAbility.Get() : nullptr;
+    if (GameplayAbility)
+        GameplayAbility->AddToRoot();
+
+    auto WeaponSoftPtr = Gadget->GetWeaponItemDefinitionSoftPtr();
+    const UFortWeaponItemDefinition* Weapon = WeaponSoftPtr ? WeaponSoftPtr->Get() : nullptr;
+    if (Weapon)
+        Weapon->AddToRoot();
+
+    SDK::DbgLog("[Gadget] loaded dependencies definition=%s abilitySet=%p attributeSet=%p "
+        "gameplayAbility=%p weapon=%p\n", Gadget->Name.ToString().c_str(),
+        static_cast<const void*>(AbilitySet), static_cast<void*>(AttributeSet),
+        static_cast<void*>(GameplayAbility), static_cast<const void*>(Weapon));
+    return AbilitySet;
+}
+
 UFortWorldItem* AFortInventory::GiveItem(const UFortItemDefinition* Def, int Count, int LoadedAmmo,
     int Level, bool ShowPickupNoti, bool updateInventory, int PhantomReserveAmmo,
     TArray<FFortItemEntryStateValue> StateValues, bool bNotifyItemInstanceAdded,
@@ -2206,6 +2356,7 @@ UFortWorldItem* AFortInventory::GiveItem(const UFortItemDefinition* Def, int Cou
         PreloadExact1040CarmineDependencies();
     if (bAshtonMiloGadget)
         PreloadExact1040AshtonMiloDependencies();
+    LoadGadgetDependencies(Gadget);
 
     // Exclusive Chapter 1 gadgets want the backpack emptied before their native ServerExecute. The Infinity Gauntlet sets this flag.
     if (VersionInfo.FortniteVersion >= 4.0 && VersionInfo.FortniteVersion <= 4.5 &&
@@ -2359,6 +2510,8 @@ UFortWorldItem* AFortInventory::GiveItem(const UFortItemDefinition* Def, int Cou
             Item->Vft[OnItemInstanceAddedVft])(Item, InventoryOwnerInterface);
         bItemAddedFallbackDispatched = true;
         bCarmineFallbackDispatched = bCarmineGadget;
+        if (Gadget && HasSavedGadgetCharges(StateValues))
+            RestoreGadgetCharges(PlayerController, Gadget, GenericAttributeValues);
     }
 
     bool bCarmineFocusHandled = false;
@@ -2414,9 +2567,7 @@ bool AFortInventory::InitializeGadgetItem(UFortWorldItem* Item, bool updateInven
     if (bAshtonMiloGadget)
         PreloadExact1040AshtonMiloDependencies();
 
-    const UFortAbilitySet* LoadedAbilitySet = nullptr;
-    if (Gadget->HasAbilitySet())
-        LoadedAbilitySet = Gadget->AbilitySet.Get();
+    const UFortAbilitySet* LoadedAbilitySet = LoadGadgetDependencies(Gadget);
 
     const bool bBigTeamGlider = VersionInfo.FortniteVersion == 10.40 && Gadget->Name.ToWString() ==
             L"Athena_Glider_Item_BigTeamMode";
@@ -3178,6 +3329,46 @@ FFortItemEntry* AFortInventory::MakeItemEntry(const UFortItemDefinition* ItemDef
 }
 
 uint64_t SetPickupItems;
+// The entry a gadget leaves the inventory with can still hold the charges it was picked up with, so the
+// live ones on the player come first.
+static void CopyGadgetCharges(const FFortItemEntry& Source, FFortItemEntry& Target,
+    AFortPlayerPawnAthena* Pawn)
+{
+    auto Gadget = Source.ItemDefinition ? Source.ItemDefinition->Cast<UFortGadgetItemDefinition>()
+            : nullptr;
+    if (!Gadget || !FFortItemEntry::HasGenericAttributeValues() ||
+        !FFortItemEntry::HasStateValues() || Target.GenericAttributeValues.Num() > 0)
+    {
+        return;
+    }
+
+    std::vector<float> Values;
+    if (!ReadLiveGadgetCharges(FindGadgetHolder(Source, Pawn), Gadget, Values))
+    {
+        if (!HasSavedGadgetCharges(Source.StateValues))
+            return;
+        for (int32 Index = 0; Index < Source.GenericAttributeValues.Num(); ++Index)
+            Values.push_back(Source.GenericAttributeValues[Index]);
+    }
+    if (Values.empty())
+        return;
+
+    for (float Value : Values)
+        Target.GenericAttributeValues.Add(Value);
+
+    if (!HasSavedGadgetCharges(Target.StateValues))
+    {
+        auto State = (FFortItemEntryStateValue*)malloc(FFortItemEntryStateValue::Size());
+        if (!State)
+            return;
+        memset((PBYTE)State, 0, FFortItemEntryStateValue::Size());
+        State->IntValue = 1;
+        State->StateType = uint8_t(GenericAttributeValueSet);
+        Target.StateValues.Add(*State, FFortItemEntryStateValue::Size());
+        free(State);
+    }
+}
+
 AFortPickupAthena* AFortInventory::SpawnPickup(FVector Loc, FFortItemEntry& Entry,
     long long SourceTypeFlag, long long SpawnSource, AFortPlayerPawnAthena* Pawn, int OverrideCount,
     bool Toss, bool RandomRotation, bool bCombine, const UClass* OverrideClass, FVector FinalLoc)
@@ -3210,6 +3401,7 @@ AFortPickupAthena* AFortInventory::SpawnPickup(FVector Loc, FFortItemEntry& Entr
             SpawnSource != EFortPickupSpawnSource::GetTossedByPlayer();
     }
     FFortWeaponMods::InitializePickup(NewPickup, Entry, bAllowRandomMods);
+    CopyGadgetCharges(Entry, NewPickup->PrimaryPickupItemEntry, Pawn);
 
     if (SetPickupItems)
     {
@@ -3362,6 +3554,35 @@ bool AFortInventory::IsPrimaryQuickbar(const UFortItemDefinition* ItemDefinition
         ItemDefinition->ItemType == EFortItemType::GetIngredient() ||
         (ItemDefinition->HasbForceIntoOverflow() && ItemDefinition->bForceIntoOverflow)
         ? false : true;
+}
+
+// A gadget puts its abilities and charges on the player, who has room for one set of each, so a second
+// copy of a gadget that doesn't stack takes the place of the first.
+bool AFortInventory::IsOnePerPlayer(const UFortItemDefinition* ItemDefinition)
+{
+    if (!ItemDefinition || !ItemDefinition->Cast<UFortGadgetItemDefinition>() ||
+        ItemDefinition->GetMaxStackSize() > 1)
+    {
+        return false;
+    }
+
+    // Swapping drops the held one, so the game has to allow that.
+    if (ItemDefinition->HasbCanBeDropped())
+        return ItemDefinition->bCanBeDropped;
+    auto PickupComponent = ItemDefinition->GetPickupComponent();
+    return PickupComponent && PickupComponent->bCanBeDroppedFromInventory;
+}
+
+UFortWorldItem* AFortInventory::FindHeldOnePerPlayerItem(const UFortItemDefinition* ItemDefinition)
+{
+    if (!this || !IsOnePerPlayer(ItemDefinition))
+        return nullptr;
+
+    auto Held = Inventory.ItemInstances.Search([&](UFortWorldItem* Item)
+        {
+            return Item && Item->ItemEntry.ItemDefinition == ItemDefinition;
+        });
+    return Held ? *Held : nullptr;
 }
 
 void AFortInventory::TickRegeneratingItems()

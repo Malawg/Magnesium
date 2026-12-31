@@ -196,6 +196,8 @@ class UAbilitySystemComponent : public UActorComponent
 public:
     UCLASS_COMMON_MEMBERS(UAbilitySystemComponent);
 
+    DEFINE_PROP(SpawnedAttributes, TArray<UObject*>);
+
     DEFINE_PROP(ActivatableAbilities, FGameplayAbilitySpecContainer);
     DEFINE_PROP(ActiveGameplayEffects, FActiveGameplayEffectsContainer);
     DEFINE_PROP(OwnerActor, AActor*);

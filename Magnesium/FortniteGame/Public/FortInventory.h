@@ -415,6 +415,14 @@ public:
     UCLASS_COMMON_MEMBERS(UFortWeaponRangedItemDefinition);
 };
 
+// Matches the engine's layout while properties are still UObjects (before 4.25).
+struct FGameplayAttributeRef
+{
+    FString AttributeName;
+    UObject* Attribute;
+    UObject* AttributeOwner;
+};
+
 class UFortGadgetItemDefinition : public UFortWorldItemDefinition
 {
 public:
@@ -423,6 +431,7 @@ public:
     DEFINE_PROP(AbilitySet, TSoftObjectPtr<UFortAbilitySet>);
     DEFINE_PROP(CharacterParts, TArray<UObject*>);
     DEFINE_PROP(AttributeSet, TSoftClassPtr<UClass>);
+    DEFINE_PROP(TrackedAttributes, TArray<FGameplayAttributeRef>);
     DEFINE_PROP(GameplayAbility, TSoftClassPtr<UClass>);
     static inline int32
         WeaponItemDefinitionSoftPtr__Offset = -2;
@@ -568,6 +577,8 @@ public:
     static FFortRangedWeaponStats* CloneStats(const UFortWeaponItemDefinition* Def);
     static int32 ReloadAllWeaponAmmo(AFortPlayerControllerAthena*);
     static bool IsPrimaryQuickbar(const UFortItemDefinition*);
+    static bool IsOnePerPlayer(const UFortItemDefinition*);
+    UFortWorldItem* FindHeldOnePerPlayerItem(const UFortItemDefinition*);
     static void TickRegeneratingItems();
     static bool BeginTrackedRechargeEquip(AFortPlayerControllerAthena*, const FGuid&);
     static void FinishTrackedRechargeEquip(AFortPlayerControllerAthena*, const FGuid&,

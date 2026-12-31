@@ -4116,7 +4116,15 @@ bool AFortPlayerPawnAthena::FinishedTargetSpline(void* _Pickup)
     auto PlayerController = (AFortPlayerControllerAthena*)Pawn->Controller;
     if (!PlayerController)
         return FinishedTargetSplineOG(Pickup);
-    if (PlayerController->HasbTryPickupSwap() ? PlayerController->bTryPickupSwap : false)
+    // A held one-per-player item is what gets swapped, whatever the player has in hand.
+    if (PlayerController->WorldInventory && PlayerController->WorldInventory
+            ->FindHeldOnePerPlayerItem(Pickup->PrimaryPickupItemEntry.ItemDefinition))
+    {
+        if (PlayerController->HasbTryPickupSwap())
+            PlayerController->bTryPickupSwap = false;
+        PlayerController->InternalPickup(&Pickup->PrimaryPickupItemEntry);
+    }
+    else if (PlayerController->HasbTryPickupSwap() ? PlayerController->bTryPickupSwap : false)
     {
         FVector FinalLoc = Pawn->K2_GetActorLocation();
 
