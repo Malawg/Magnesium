@@ -71,6 +71,7 @@ public:
     DEFINE_PROP(StreamingBoundingBox, FBox);
     DEFINE_PROP(DynamicFoundationType, uint8);
     DEFINE_PROP(LevelToStream, FName);
+    DEFINE_PROP(MapLocationTag, FGameplayTag); // the tag of its name on the map
     DEFINE_PROP(AdditionalWorlds, TArray<TSoftObjectPtr<UObject>>);
     DEFINE_BITFIELD_PROP(bServerStreamedInLevel);
     DEFINE_BITFIELD_PROP(bFoundationEnabled);

@@ -877,9 +877,55 @@ namespace
             [&](const char* Place) { return Name == Place; });
     }
 
+    // The names on the map. Each one belongs to a building, and its tag is what the players' game goes by when it
+    // turns the name gold. That isn't always the tag of the place: Dusty Depot's name still has Dusty Divot's.
+    struct FMapName
+    {
+        FGameplayTag Tag{};
+        FGameplayTag Place{}; // the place its building is in
+    };
+
+    std::vector<FMapName> ReadMapNames()
+    {
+        std::vector<FMapName> Names;
+        if (!ABuildingFoundation::StaticClass() || !ABuildingFoundation::HasMapLocationTag())
+            return Names;
+
+        TArray<AActor*> Buildings{};
+        Utils::GetAll(ABuildingFoundation::StaticClass(), Buildings);
+        for (auto& Building : Buildings)
+        {
+            FMapName Name{ ((ABuildingFoundation*)Building)->MapLocationTag };
+            if (!IsNamedPlace(Name.Tag))
+                continue;
+
+            const FVector Location = Building->K2_GetActorLocation();
+            if (GetNearestNamedPlace((double)Location.X, (double)Location.Y, Name.Place))
+                Names.push_back(Name);
+        }
+        Buildings.Free();
+        return Names;
+    }
+
+    // The tag of a place's name on the map. Returns false if the map doesn't show one.
+    bool GetMapNameTag(const std::vector<FMapName>& Names, const FGameplayTag& Place, FGameplayTag& OutTag)
+    {
+        auto Name = std::find_if(Names.begin(), Names.end(),
+            [&](const FMapName& Known) { return IsSameTag(Known.Tag, Place); });
+        if (Name == Names.end())
+            Name = std::find_if(Names.begin(), Names.end(),
+                [&](const FMapName& Known) { return IsSameTag(Known.Place, Place); });
+        if (Name == Names.end())
+            return false;
+
+        OutTag = Name->Tag;
+        return true;
+    }
+
     struct FHotSpotCandidate
     {
         FGameplayTag Tag{};
+        FGameplayTag NameTag{}; // of its name on the map
         double X = 0, Y = 0;
         int Buildings = 0;
     };
@@ -928,6 +974,10 @@ namespace
                 return false;
             };
 
+        // Only places whose name can turn gold, unless no name could be read at all.
+        const auto MapNames = ReadMapNames();
+        QuestReporter::Log("Hot spots: " + std::to_string(MapNames.size()) + " names on the map can turn gold");
+
         std::vector<FHotSpotCandidate> Candidates;
         for (const auto& Spot : GSpots)
         {
@@ -941,7 +991,11 @@ namespace
                     [&](const FHotSpotCandidate& Candidate) { return IsSameTag(Candidate.Tag, Place.Tag); });
                 if (Known == Candidates.end())
                 {
-                    Candidates.push_back({ Place.Tag });
+                    FGameplayTag NameTag = Place.Tag;
+                    if (!MapNames.empty() && !GetMapNameTag(MapNames, Place.Tag, NameTag))
+                        continue;
+
+                    Candidates.push_back({ Place.Tag, NameTag });
                     Known = Candidates.end() - 1;
                 }
                 Known->X += Spot.X;
@@ -1040,6 +1094,9 @@ namespace
                 const size_t Picked = Fitting[(std::min)((size_t)(RandomPercent() / 100.0 * Fitting.size()),
                     Fitting.size() - 1)];
                 Marked.GameplayTags.Add(Candidates[Picked].Tag, FGameplayTag::Size());
+                // The name on the map needs its own tag to turn gold.
+                if (!IsSameTag(Candidates[Picked].NameTag, Candidates[Picked].Tag))
+                    Marked.GameplayTags.Add(Candidates[Picked].NameTag, FGameplayTag::Size());
                 Candidates.erase(Candidates.begin() + Picked);
             }
         }
