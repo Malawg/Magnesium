@@ -2366,9 +2366,10 @@ void VendWobble__FinishedFunc(UObject* Context, FFrame& Stack)
 std::map<int, float> VendingMachineWeights;
 // Default.VendingMachine.ItemsAreFree in the match's own table. A free machine offers each item only once.
 bool bVendingItemsAreFree = false;
+// MatchDataWorld is the world whose map info and balance tables are ready to read.
 // Rolling the machines needs both the chances and the loot tables. Which one is ready first depends on how
 // fast the map loads, so the roll waits until this world has both.
-TWeakObjectPtr<UWorld> VendingWeightsWorld;
+TWeakObjectPtr<UWorld> MatchDataWorld;
 TWeakObjectPtr<UWorld> VendingLootWorld;
 TWeakObjectPtr<UWorld> VendingRolledWorld;
 
@@ -2421,6 +2422,18 @@ static bool ReadMatchBalanceRow(const UFortPlaylistAthena* Playlist, AFortGameSt
     }
 
     return false;
+}
+
+// FScalableFloat::Evaluate, but with the match's own table in front of the one the value names.
+static float EvaluateForMatch(FScalableFloat& Scalable, const UFortPlaylistAthena* Playlist,
+    AFortGameStateAthena* GameState)
+{
+    if (!Scalable.Curve.CurveTable || !Scalable.Curve.RowName.IsValid())
+        return Scalable.Value;
+
+    float Row = 0.f;
+    ReadMatchBalanceRow(Playlist, GameState, Scalable.Curve.CurveTable, Scalable.Curve.RowName, 0.f, Row);
+    return Scalable.Value * Row;
 }
 
 static bool FillVendingMachine(ABuildingItemCollectorActor* CollectorActor, int Rarity)
@@ -2493,7 +2506,7 @@ static bool FillVendingMachine(ABuildingItemCollectorActor* CollectorActor, int 
 static void RollVendingMachines()
 {
     auto World = UWorld::GetWorld();
-    if (!World || VendingWeightsWorld.Get() != World || VendingLootWorld.Get() != World ||
+    if (!World || MatchDataWorld.Get() != World || VendingLootWorld.Get() != World ||
         VendingRolledWorld.Get() == World)
     {
         return;
@@ -3474,6 +3487,122 @@ namespace
         return false;
     }
 
+    const UClass* ResolveSpawnerVehicleClass(AFortAthenaVehicleSpawner* Spawner)
+    {
+        if (const UClass* Loaded = Spawner->GetVehicleClass())
+            return Loaded;
+
+        // The spawner only names its vehicle, so the class may still have to be loaded.
+        const int32 Offset = Spawner->GetOffset("VehicleClass");
+        return Offset > 0 ? GetFromOffset<TSoftClassPtr<UClass>>(Spawner, Offset).Get() : nullptr;
+    }
+
+    bool IsVehicleClassOrChild(const UClass* VehicleClass, const UClass* Parent)
+    {
+        for (const UStruct* Current = VehicleClass; Current; Current = Current->GetSuper())
+        {
+            if (Current == Parent)
+                return true;
+        }
+        return false;
+    }
+
+    float RandomUnit()
+    {
+        return (float)rand() / (float)RAND_MAX;
+    }
+
+    // On builds where the map info holds the spawn percentages (10.40), keeps that share of each vehicle's
+    // spawners and marks the rest as done. A vehicle the map info doesn't list has no share, so none spawn.
+    int32 ApplyMapInfoVehicleShares(UWorld* World)
+    {
+        auto GameMode = (AFortGameMode*)World->AuthorityGameMode;
+        auto GameState = GameMode ? GameMode->GameState : nullptr;
+        if (!GameState || !GameState->HasMapInfo() || !GameState->MapInfo ||
+            !GameState->MapInfo->HasVehicleClassDetails())
+        {
+            return 0;
+        }
+
+        const auto Playlist = ResolveActivePlaylist(GameState);
+        auto& AllDetails = GameState->MapInfo->VehicleClassDetails;
+
+        std::vector<const UClass*> DetailClasses;
+        for (int32 Index = 0; Index < AllDetails.Num(); ++Index)
+        {
+            DetailClasses.push_back(AllDetails.Get(Index, FVehicleClassDetails::Size())
+                    .VehicleClass.Get());
+        }
+
+        std::vector<std::vector<AFortAthenaVehicleSpawner*>> Groups(DetailClasses.size());
+        int32 SkippedCount = 0;
+        for (auto& Cached : GDeferredVehicleSpawnState.CachedVehicleSpawners)
+        {
+            auto* Spawner = Cached.Get();
+            if (!Spawner || IsVehicleSpawnSourceProcessed(Spawner) ||
+                Spawner->HasCachedFortVehicleItemDef())
+            {
+                continue;
+            }
+
+            const UClass* VehicleClass = ResolveSpawnerVehicleClass(Spawner);
+            if (!VehicleClass)
+                continue;
+
+            size_t Match = DetailClasses.size();
+            for (size_t Index = 0; Index < DetailClasses.size(); ++Index)
+            {
+                if (DetailClasses[Index] == VehicleClass)
+                {
+                    Match = Index;
+                    break;
+                }
+                if (Match == DetailClasses.size() && DetailClasses[Index] &&
+                    IsVehicleClassOrChild(VehicleClass, DetailClasses[Index]))
+                {
+                    Match = Index;
+                }
+            }
+
+            if (Match == DetailClasses.size())
+            {
+                MarkVehicleSpawnSourceProcessed(Spawner);
+                ++SkippedCount;
+                continue;
+            }
+            Groups[Match].push_back(Spawner);
+        }
+
+        for (size_t Index = 0; Index < Groups.size(); ++Index)
+        {
+            auto& Group = Groups[Index];
+            if (Group.empty())
+                continue;
+
+            auto& Details = AllDetails.Get(static_cast<int32>(Index), FVehicleClassDetails::Size());
+            const float Min = EvaluateForMatch(Details.VehicleMinSpawnPercent, Playlist, GameState);
+            const float Max = EvaluateForMatch(Details.VehicleMaxSpawnPercent, Playlist, GameState);
+            const float Share = std::clamp((Min + (Max - Min) * RandomUnit()) * 0.01f, 0.f, 1.f);
+
+            // Rounds up or down at random, so a vehicle with a single spawner still follows its percentage.
+            size_t Keep = Share <= 0.f ? 0 : static_cast<size_t>(Group.size() * Share + RandomUnit());
+            Keep = (std::min)(Keep, Group.size());
+
+            for (size_t Picked = 0; Picked < Group.size(); ++Picked)
+            {
+                const size_t Other = Picked + rand() % (Group.size() - Picked);
+                std::swap(Group[Picked], Group[Other]);
+                if (Picked >= Keep)
+                {
+                    MarkVehicleSpawnSourceProcessed(Group[Picked]);
+                    ++SkippedCount;
+                }
+            }
+        }
+
+        return SkippedCount;
+    }
+
     int32 RunVehicleSpawnDiscoveryPass()
     {
         auto* World = UWorld::GetWorld();
@@ -3656,6 +3785,7 @@ namespace
             }
             SpawnerCount = static_cast<int32>(GDeferredVehicleSpawnState
                     .CachedVehicleSpawners.size());
+            ChanceSkippedCount += ApplyMapInfoVehicleShares(World);
 
             const int32 SpawnerStartIndex = SpawnerCount > 0 ? GDeferredVehicleSpawnState
                         .VehicleSpawnerCursor % SpawnerCount : 0;
@@ -3675,7 +3805,7 @@ namespace
                     continue;
                 }
 
-                auto* VehicleClass = Spawner->GetVehicleClass();
+                const UClass* VehicleClass = ResolveSpawnerVehicleClass(Spawner);
                 if (!VehicleClass)
                 {
                     ++MissingClassCount;
@@ -3779,6 +3909,21 @@ namespace
         GDeferredVehicleSpawnState.NextAttemptTimeMs =
             CurrentTimeMs + VehicleInitialDiscoveryDelayMs;
         GDeferredVehicleSpawnState.DeadlineTimeMs = CurrentTimeMs + VehicleSpawnRetryWindowMs;
+    }
+
+    // Builds that don't spread vehicle spawning over time place them all at once, as soon as both the map
+    // and the match's balance data are there.
+    void SpawnVehiclesWhenReady()
+    {
+        auto* World = UWorld::GetWorld();
+        if (!World || UsesDeferredVehicleSpawnDiscovery() || MatchDataWorld.Get() != World ||
+            GDeferredVehicleSpawnState.World.Get() != World || !GDeferredVehicleSpawnState.Started ||
+            GDeferredVehicleSpawnState.PassCount > 0)
+        {
+            return;
+        }
+
+        RunVehicleSpawnDiscoveryPass();
     }
 
     struct FJumpFatiguePolicySnapshot
@@ -5961,11 +6106,10 @@ void AFortGameMode::ReadyToStartMatch_(UObject* Context, FFrame& Stack, bool* Re
                 GameMode->GameSession->MaxPlayers = 100;
 
         EnsureLegacyLateGameSafeZoneLocations(GameMode);
+        MatchDataWorld = TWeakObjectPtr<UWorld>(UWorld::GetWorld());
         if (VersionInfo.FortniteVersion > 3.4)
-        {
-            VendingWeightsWorld = TWeakObjectPtr<UWorld>(UWorld::GetWorld());
             RollVendingMachines();
-        }
+        SpawnVehiclesWhenReady();
         GameMode->bWorldIsReady = true;
     }
 
@@ -8548,6 +8692,7 @@ void AFortGameMode::FinishWorldInitialization(AFortGameMode* _this, AActor* Worl
     ConsumableSpawners.Free();
 
     BeginDeferredVehicleSpawnDiscovery();
+    SpawnVehiclesWhenReady();
 
     if (VersionInfo.FortniteVersion > 3.4)
     {

@@ -135,6 +135,16 @@ public:
     double                                        SphereRadius; // 0x0030(0x0008)
 };
 
+struct FVehicleClassDetails
+{
+public:
+    USCRIPTSTRUCT_COMMON_MEMBERS(FVehicleClassDetails);
+
+    DEFINE_STRUCT_PROP(VehicleClass, TSoftClassPtr<UClass>);
+    DEFINE_STRUCT_PROP(VehicleMinSpawnPercent, FScalableFloat);
+    DEFINE_STRUCT_PROP(VehicleMaxSpawnPercent, FScalableFloat);
+};
+
 class AFortAthenaMapInfo : public AActor
 {
 public:
@@ -142,6 +152,7 @@ public:
 
     DEFINE_PROP(SupplyDropInfoList, TArray<UFortSupplyDropInfo*>);
     DEFINE_PROP(VendingMachineRarityCount, FScalableFloat);
+    DEFINE_PROP(VehicleClassDetails, TArray<FVehicleClassDetails>);
     DEFINE_PROP(SafeZoneDefinition, FFortSafeZoneDefinition);
     DEFINE_PROP(SafeZoneDefinitions, TArray<FFortSafeZoneDefinition>);
     DEFINE_PROP(AircraftClass, TSubclassOf<AFortAthenaAircraft>);
