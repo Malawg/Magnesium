@@ -118,6 +118,16 @@ public:
 class UNetDriver;
 class AController;
 
+class AFortPlayerParachute : public AActor
+{
+public:
+    UCLASS_COMMON_MEMBERS(AFortPlayerParachute);
+
+    DEFINE_PROP(ParachuteItemDef, UObject*);
+
+    DEFINE_FUNC(InitalizeFromItemDef, void);
+};
+
 class AFortPlayerPawnAthena : public AActor
 {
 public:
@@ -164,6 +174,9 @@ public:
     DEFINE_BITFIELD_PROP(bIsSkydiving);
     DEFINE_BITFIELD_PROP(bIsSkydivingFromBus);
     DEFINE_BITFIELD_PROP(bIsParachuteOpen);
+    DEFINE_PROP(ParachuteAttachment, AFortPlayerParachute*);
+    DEFINE_PROP(GliderOverrideStack, TArray<UObject*>);
+    DEFINE_PROP(bResetGliderOverrideOnLanding, bool);
     DEFINE_PROP(GliderRedeployAllowedRow, FScalableFloat);
     DEFINE_PROP(GliderRedeployLateralVelocityMultiplierRow, FScalableFloat);
     DEFINE_PROP(GliderRedeployHeighLimitRow, FScalableFloat);
@@ -182,6 +195,8 @@ public:
     DEFINE_FUNC(PawnStopFire, void);
 
     DEFINE_FUNC(BeginSkydiving, void);
+    DEFINE_FUNC(ForceOpenParachuteAndOverrideGlider, void);
+    DEFINE_FUNC(OnRep_GliderOverride, void);
 
     // Roughly S1-S4 ship without native SetShield/SetMaxShield, and UObject::Call returns silently when one is missing.
     static void WarnMissingAttributeOnce(bool& bWarned, const char* AttributeName)
@@ -623,6 +638,7 @@ public:
     DefUHookOg(Athena_MedConsumable_Triggered);
     DefUHookOgRet(AActor*, ServerOnExitVehicle_);
     DefUHookOg(EmoteStopped_);
+    DefUHookOg(ForceOpenParachuteAndOverrideGlider_);
     DefUHookOg(ServerHandlePickupWithRequestedSwap);
     DefHookOg(void, EndSkydiving, AFortPlayerPawnAthena*);
     DefUHookOg(ServerReviveFromDBNO_);
@@ -630,6 +646,9 @@ public:
     DefUHookOg(ServerInterrogateDBNOPlayer_);
 
     static void TickHealthStateRepair(UNetDriver* Driver);
+
+    // Makes sure that players glide with the glider on top of their pawn's override stack.
+    static void TickGliderOverrides();
 
     static bool PlayCommandGrantPickupAnimation(AFortPlayerPawnAthena* Pawn,
         const UFortItemDefinition* ItemDefinition, int32 Count, int32 LoadedAmmo, int32 Level);

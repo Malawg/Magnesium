@@ -11,6 +11,7 @@
 #include "../../Erbium/Public/Configuration.h"
 #include "../../Erbium/Public/GUI.h"
 #include "../../Erbium/Public/PlayerLoadout.h"
+#include "../../Erbium/Public/QuestReporter.h"
 #include "../../Erbium/Support/Public/FaultGuard.h"
 
 #include <array>
@@ -4458,6 +4459,166 @@ void AFortPlayerPawnAthena::EmoteStopped_(UObject* Context, FFrame& Stack)
     return callOG(Pawn, Stack.GetCurrentNativeFunction(), EmoteStopped, MontageItemDef);
 }
 
+namespace
+{
+    struct FGliderOverrideRequest
+    {
+        TWeakObjectPtr<AFortPlayerPawnAthena> Pawn;
+        UObject* Glider = nullptr;
+        ULONGLONG StartMs = 0;
+        bool bPushedHere = false;
+        bool bResetOnLanding = false;
+        bool bLogged = false;
+    };
+
+    std::vector<FGliderOverrideRequest> GGliderOverrideRequests;
+    int32 GGliderOverrideLogs = 0;
+
+    std::string GetGliderName(const UObject* Object)
+    {
+        return Object ? std::string(Object->Name.ToString().c_str()) : std::string("none");
+    }
+
+    void LogGliderOverride(const std::string& Text)
+    {
+        if (GGliderOverrideLogs++ < 60)
+            QuestReporter::Log("Glider override: " + Text);
+    }
+
+    void LoadGliderAsset(UObject* Glider, const char* PropertyName, const UClass* AssetClass)
+    {
+        const auto Offset = Glider->GetOffset(PropertyName);
+        if (Offset != -1 && AssetClass)
+            GetFromOffset<FSoftObjectPtr>(Glider, Offset).InternalGet(AssetClass);
+    }
+
+    UObject* GetTopGliderOverride(AFortPlayerPawnAthena* Pawn)
+    {
+        auto& Overrides = Pawn->GetGliderOverrideStack();
+        return Overrides.Num() > 0 ? Overrides.Get(Overrides.Num() - 1, sizeof(UObject*)) : nullptr;
+    }
+}
+
+// Blueprints call this to give a player another glider for one flight, such as the Batman grapnel's cape.
+void AFortPlayerPawnAthena::ForceOpenParachuteAndOverrideGlider_(UObject* Context, FFrame& Stack)
+{
+    UObject* Glider = nullptr;
+    uint32 ResetOnLanding = 0;
+    uint32 ForceIntoRedeploy = 0;
+
+    Stack.StepCompiledIn(&Glider);
+    Stack.StepCompiledIn(&ResetOnLanding);
+    Stack.StepCompiledIn(&ForceIntoRedeploy);
+    Stack.IncrementCode();
+
+    auto Pawn = (AFortPlayerPawnAthena*)Context;
+    const bool bResetOnLanding = (ResetOnLanding & 0xFF) != 0;
+    const bool bForceIntoRedeploy = (ForceIntoRedeploy & 0xFF) != 0;
+
+    // A glider only points at its assets, and nobody has loaded those of a glider that isn't in a locker.
+    if (Glider)
+    {
+        LoadGliderAsset(Glider, "ParachutePrefabClass", UClass::StaticClass());
+        LoadGliderAsset(Glider, "SkeletalMesh", FindClass("SkeletalMesh"));
+        LoadGliderAsset(Glider, "AnimClass", UClass::StaticClass());
+        LoadGliderAsset(Glider, "PlayerAnimSet", FindClass("FortPlayerGliderAnimSet"));
+    }
+
+    callOG(Pawn, Stack.GetCurrentNativeFunction(), ForceOpenParachuteAndOverrideGlider, Glider,
+        bResetOnLanding, bForceIntoRedeploy);
+
+    if (!Glider || !Pawn->HasGliderOverrideStack())
+        return;
+
+    FGliderOverrideRequest Request;
+    Request.Pawn = TWeakObjectPtr<AFortPlayerPawnAthena>(Pawn);
+    Request.Glider = Glider;
+    Request.StartMs = GetTickCount64();
+    Request.bResetOnLanding = bResetOnLanding;
+
+    if (GetTopGliderOverride(Pawn) != Glider)
+    {
+        Pawn->GetGliderOverrideStack().Add(Glider);
+        Pawn->OnRep_GliderOverride();
+        Pawn->ForceNetUpdate();
+        Request.bPushedHere = true;
+    }
+
+    GGliderOverrideRequests.push_back(Request);
+}
+
+void AFortPlayerPawnAthena::TickGliderOverrides()
+{
+    static ULONGLONG NextTickMs = 0;
+    const auto NowMs = GetTickCount64();
+    if (NowMs < NextTickMs)
+        return;
+    NextTickMs = NowMs + 200;
+
+    TArray<AFortPlayerPawnAthena*> Pawns;
+    Utils::GetAll<AFortPlayerPawnAthena>(Pawns);
+    for (auto& Pawn : Pawns)
+    {
+        if (!Pawn || !Pawn->HasGliderOverrideStack() || !Pawn->HasParachuteAttachment() ||
+            !Pawn->HasbIsParachuteOpen() || !Pawn->bIsParachuteOpen)
+        {
+            continue;
+        }
+
+        auto Wanted = GetTopGliderOverride(Pawn);
+        auto Parachute = Pawn->ParachuteAttachment;
+        if (!Wanted || !Parachute || !Parachute->HasParachuteItemDef() || Parachute->ParachuteItemDef == Wanted)
+            continue;
+
+        LogGliderOverride(GetGliderName(Parachute->ParachuteItemDef) + " was open, changing it to " +
+            GetGliderName(Wanted));
+        Parachute->InitalizeFromItemDef(Wanted, true);
+        Parachute->ParachuteItemDef = Wanted;
+        Parachute->ForceNetUpdate();
+    }
+    Pawns.Free();
+
+    for (size_t i = 0; i < GGliderOverrideRequests.size();)
+    {
+        auto& Request = GGliderOverrideRequests[i];
+        auto Pawn = Request.Pawn.Get();
+        const auto AgeMs = NowMs - Request.StartMs;
+        if (!Pawn)
+        {
+            GGliderOverrideRequests.erase(GGliderOverrideRequests.begin() + i);
+            continue;
+        }
+
+        const bool bOpen = Pawn->HasbIsParachuteOpen() && Pawn->bIsParachuteOpen;
+        if (!Request.bLogged && AgeMs >= 600)
+        {
+            Request.bLogged = true;
+            auto Parachute = Pawn->HasParachuteAttachment() ? Pawn->ParachuteAttachment : nullptr;
+            LogGliderOverride("asked for " + GetGliderName(Request.Glider) + ", the game " +
+                (Request.bPushedHere ? "didn't note it (Magnesium did)" : "noted it") + ", top of the stack " +
+                GetGliderName(GetTopGliderOverride(Pawn)) + ", glider " + (bOpen ? "open" : "closed") + ", showing " +
+                (Parachute ? GetGliderName(Parachute->ParachuteItemDef) + " as " + GetGliderName(Parachute->Class)
+                           : std::string("no glider actor on the server")));
+        }
+
+        if (bOpen || AgeMs < 1500)
+        {
+            ++i;
+            continue;
+        }
+
+        // The game takes back its own overrides on landing. This one it doesn't know about.
+        if (Request.bPushedHere && Request.bResetOnLanding && GetTopGliderOverride(Pawn) == Request.Glider)
+        {
+            auto& Overrides = Pawn->GetGliderOverrideStack();
+            Overrides.Remove(Overrides.Num() - 1);
+            Pawn->OnRep_GliderOverride();
+            Pawn->ForceNetUpdate();
+        }
+        GGliderOverrideRequests.erase(GGliderOverrideRequests.begin() + i);
+    }
+}
+
 void AFortPlayerPawnAthena::EndSkydiving(AFortPlayerPawnAthena* Pawn)
 {
     auto PlayerControllerClass = AFortPlayerControllerAthena::StaticClass();
@@ -4808,6 +4969,8 @@ void AFortPlayerPawnAthena::PostLoadHook()
         ServerOnExitVehicle_OG);
 
     Utils::ExecHook(GetDefaultObj()->GetFunction("EmoteStopped"), EmoteStopped_, EmoteStopped_OG);
+    Utils::ExecHook(GetDefaultObj()->GetFunction("ForceOpenParachuteAndOverrideGlider"),
+        ForceOpenParachuteAndOverrideGlider_, ForceOpenParachuteAndOverrideGlider_OG);
 
     SDK::DbgLog("  [PPA] 4 exec hooks done, pre-EndSkydiving\n");
     auto EndSkydivingFn = GetDefaultObj()->GetFunction("EndSkydiving");

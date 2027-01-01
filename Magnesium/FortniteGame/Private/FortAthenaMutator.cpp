@@ -8354,6 +8354,8 @@ void FFortAthenaNativeLTMCompatibility::Tick(UNetDriver* Driver, float DeltaSeco
         return;
     }
 
+    AFortPlayerPawnAthena::TickGliderOverrides();
+
     const UFortPlaylistAthena* Playlist = nullptr;
     const FNativeLTMPlaylistDescriptor* Descriptor = nullptr;
     if (GameState->HasCurrentPlaylistInfo())
