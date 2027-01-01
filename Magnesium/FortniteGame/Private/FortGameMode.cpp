@@ -2362,10 +2362,173 @@ void VendWobble__FinishedFunc(UObject* Context, FFrame& Stack)
     return VendWobble__FinishedFuncOG(Context, Stack);
 }
 
-std::unordered_map<int, float> WeightMap;
-float Sum = 0;
-float Weight;
-float TotalWeight;
+// The chance of each vending machine rarity, read from the match's own table. Rarity 0 means no machine.
+std::map<int, float> VendingMachineWeights;
+// Default.VendingMachine.ItemsAreFree in the match's own table. A free machine offers each item only once.
+bool bVendingItemsAreFree = false;
+// Rolling the machines needs both the chances and the loot tables. Which one is ready first depends on how
+// fast the map loads, so the roll waits until this world has both.
+TWeakObjectPtr<UWorld> VendingWeightsWorld;
+TWeakObjectPtr<UWorld> VendingLootWorld;
+TWeakObjectPtr<UWorld> VendingRolledWorld;
+
+static int PickVendingMachineRarity(const std::map<int, float>& Weights)
+{
+    float Total = 0.f;
+    for (auto& [Rarity, Chance] : Weights)
+        Total += Chance;
+
+    float Roll = ((float)rand() / (float)RAND_MAX) * Total;
+    int Picked = 0;
+    for (auto& [Rarity, Chance] : Weights)
+    {
+        if (Chance <= 0.f)
+            continue;
+
+        Picked = Rarity;
+        if (Roll <= Chance)
+            break;
+
+        Roll -= Chance;
+    }
+
+    return Picked;
+}
+
+// Reads a balance row the way the match sees it: the playlist's table first, then the game state's, then Default.
+static bool ReadMatchBalanceRow(const UFortPlaylistAthena* Playlist, AFortGameStateAthena* GameState,
+    const UCurveTable* Default, FName RowName, float Time, float& Value)
+{
+    const UCurveTable* Tables[] = {
+        Playlist && Playlist->HasGameData() ? Playlist->GameData.Get() : nullptr,
+        GameState && GameState->HasAthenaGameDataTable() ? GameState->AthenaGameDataTable : nullptr,
+        Default
+    };
+
+    for (auto Table : Tables)
+    {
+        if (!Table)
+            continue;
+
+        uint8 Result = 1; // EEvaluateCurveTableResult: 0 is RowFound, 1 is RowNotFound
+        float Found = 0.f;
+        UDataTableFunctionLibrary::EvaluateCurveTableRow(Table, RowName, Time, &Result, &Found, FString());
+        if (Result == 0)
+        {
+            Value = Found;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static bool FillVendingMachine(ABuildingItemCollectorActor* CollectorActor, int Rarity)
+{
+    constexpr int MaxEmptyRolls = 12;
+    constexpr int MaxRepeatRolls = 100;
+
+    std::vector<const UFortItemDefinition*> Offered;
+    for (int i = 0; i < CollectorActor->ItemCollections.Num(); i++)
+    {
+        auto& Collection = CollectorActor->ItemCollections.Get(i, FCollectorUnitInfo::Size());
+        if (Collection.bUseDefinedOutputItem && Collection.OutputItem)
+            Offered.push_back(Collection.OutputItem);
+    }
+
+    for (int i = 0; i < CollectorActor->ItemCollections.Num(); i++)
+    {
+        auto& Collection = CollectorActor->ItemCollections.Get(i, FCollectorUnitInfo::Size());
+
+        if (Collection.bUseDefinedOutputItem)
+            continue;
+
+        bool bFilled = false;
+        int EmptyRolls = 0;
+        int RepeatRolls = 0;
+        while (!bFilled)
+        {
+            TArray<FFortItemEntry*> LootDrops{};
+
+            UFortLootPackage::ChooseLootForContainer(LootDrops,
+                CollectorActor->DefaultItemLootTierGroupName, Rarity);
+
+            const UFortItemDefinition* Item = nullptr;
+            for (auto& LootDrop : LootDrops)
+            {
+                if (!Item && AFortInventory::IsPrimaryQuickbar(LootDrop->ItemDefinition))
+                    Item = LootDrop->ItemDefinition;
+            }
+
+            // Only repeats an item if the loot keeps offering nothing else, so the slot is never left empty.
+            const bool bRepeat = Item && bVendingItemsAreFree &&
+                std::find(Offered.begin(), Offered.end(), Item) != Offered.end() &&
+                ++RepeatRolls < MaxRepeatRolls;
+
+            if (Item && !bRepeat)
+            {
+                if (Collection.OutputItemEntry.Num() > 0)
+                    Collection.OutputItemEntry.ResetNum();
+                Collection.OutputItem = Item;
+
+                for (auto& LootDrop : LootDrops)
+                    Collection.OutputItemEntry.Add(*LootDrop, FFortItemEntry::Size());
+
+                Offered.push_back(Item);
+                bFilled = true;
+            }
+
+            for (auto& LootDrop : LootDrops)
+                free(LootDrop);
+            LootDrops.Free();
+
+            if (!Item && ++EmptyRolls >= MaxEmptyRolls)
+                return false;
+        }
+    }
+
+    return true;
+}
+
+static void RollVendingMachines()
+{
+    auto World = UWorld::GetWorld();
+    if (!World || VendingWeightsWorld.Get() != World || VendingLootWorld.Get() != World ||
+        VendingRolledWorld.Get() == World)
+    {
+        return;
+    }
+    VendingRolledWorld = TWeakObjectPtr<UWorld>(World);
+
+    int Kept = 0;
+    TArray<ABuildingItemCollectorActor*> Collectors{};
+    Utils::GetAll<ABuildingItemCollectorActor>(Collectors);
+    for (auto& CollectorActor : Collectors)
+    {
+        int Rarity = PickVendingMachineRarity(VendingMachineWeights);
+
+        // Whether there is a machine is decided once, above. If its rarity has no loot, it gets another
+        // rarity from the table instead of a second chance to disappear.
+        auto Remaining = VendingMachineWeights;
+        Remaining.erase(0);
+        while (Rarity != 0 && !FillVendingMachine(CollectorActor, Rarity))
+        {
+            Remaining.erase(Rarity);
+            Rarity = PickVendingMachineRarity(Remaining);
+        }
+
+        if (Rarity == 0)
+        {
+            CollectorActor->K2_DestroyActor();
+            continue;
+        }
+
+        CollectorActor->StartingGoalLevel = Rarity;
+        Kept++;
+    }
+    SDK::DbgLog("[Vending] kept %d of %d machines\n", Kept, Collectors.Num());
+    Collectors.Free();
+}
 
 class AFortAthenaLivingWorldStaticPointProvider : public AActor
 {
@@ -5579,25 +5742,22 @@ void AFortGameMode::ReadyToStartMatch_(UObject* Context, FFrame& Stack, bool* Re
                 if (!GameData)
                     GameData = FindObject<UCurveTable>(L"/Game/Athena/Balance/DataTables/AthenaGameData.AthenaGameData");
 
+                VendingMachineWeights.clear();
                 for (int i = 0; i < 6; i++)
                 {
-                    float Weight;
-                    UDataTableFunctionLibrary::EvaluateCurveTableRow(
+                    float Chance = 0.f;
+                    ReadMatchBalanceRow(Playlist, GameState,
                         GameState->MapInfo->VendingMachineRarityCount.Curve.CurveTable,
-                        GameState->MapInfo->VendingMachineRarityCount.Curve.RowName, (float)i,
-                        nullptr, &Weight, FString());
+                        GameState->MapInfo->VendingMachineRarityCount.Curve.RowName, (float)i, Chance);
 
-                    WeightMap[i] = Weight;
-                    Sum += Weight;
+                    VendingMachineWeights[i] = Chance;
                 }
 
-                UDataTableFunctionLibrary::EvaluateCurveTableRow(
+                float ItemsAreFree = 0.f;
+                ReadMatchBalanceRow(Playlist, GameState,
                     GameState->MapInfo->VendingMachineRarityCount.Curve.CurveTable,
-                    GameState->MapInfo->VendingMachineRarityCount.Curve.RowName, 0.f, nullptr,
-                    &Weight, FString());
-
-                TotalWeight = std::accumulate(WeightMap.begin(), WeightMap.end(), 0.0f, [&](float acc, const std::pair<int, float>& p)
-                    { return acc + p.second; });
+                    FName(L"Default.VendingMachine.ItemsAreFree"), 0.f, ItemsAreFree);
+                bVendingItemsAreFree = ItemsAreFree != 0.f;
             }
 
             if (VersionInfo.FortniteVersion >= 3.3 && VersionInfo.FortniteVersion < 17 &&
@@ -5801,6 +5961,11 @@ void AFortGameMode::ReadyToStartMatch_(UObject* Context, FFrame& Stack, bool* Re
                 GameMode->GameSession->MaxPlayers = 100;
 
         EnsureLegacyLateGameSafeZoneLocations(GameMode);
+        if (VersionInfo.FortniteVersion > 3.4)
+        {
+            VendingWeightsWorld = TWeakObjectPtr<UWorld>(UWorld::GetWorld());
+            RollVendingMachines();
+        }
         GameMode->bWorldIsReady = true;
     }
 
@@ -8386,99 +8551,12 @@ void AFortGameMode::FinishWorldInitialization(AFortGameMode* _this, AActor* Worl
 
     if (VersionInfo.FortniteVersion > 3.4)
     {
-        TArray<ABuildingItemCollectorActor*> Collectors{};
-        Utils::GetAll<ABuildingItemCollectorActor>(Collectors);
-        for (auto& CollectorActor : Collectors)
-        {
-            if (Sum > Weight)
-            {
-            PickNum: auto RandomNum = (float)rand() / (RAND_MAX / TotalWeight);
+        VendingLootWorld = TWeakObjectPtr<UWorld>(UWorld::GetWorld());
+        RollVendingMachines();
 
-                int Rarity = 0;
-                bool found = false;
-
-                for (auto& Element : WeightMap)
-                {
-                    float Weight = Element.second;
-
-                    if (Weight == 0)
-                        continue;
-
-                    if (RandomNum <= Weight)
-                    {
-                        Rarity = Element.first;
-
-                        found = true;
-                        break;
-                    }
-
-                    RandomNum -= Weight;
-                }
-
-                if (!found)
-                    goto PickNum;
-
-                if (Rarity == 0)
-                {
-                    CollectorActor->K2_DestroyActor();
-                    continue;
-                }
-
-                int AttemptsToGetItem = 0;
-                for (int i = 0; i < CollectorActor->ItemCollections.Num(); i++)
-                {
-                    if (AttemptsToGetItem > 10)
-                    {
-                        AttemptsToGetItem = 0;
-                        goto PickNum;
-                    }
-
-                    auto& Collection = CollectorActor->ItemCollections.Get(i, FCollectorUnitInfo::Size());
-
-                    if (Collection.bUseDefinedOutputItem)
-                        continue;
-
-                    TArray<FFortItemEntry*> LootDrops{};
-
-                    UFortLootPackage::ChooseLootForContainer(LootDrops,
-                        CollectorActor->DefaultItemLootTierGroupName, Rarity);
-
-                    if (Collection.OutputItemEntry.Num() > 0)
-                    {
-                        Collection.OutputItemEntry.ResetNum();
-                        Collection.OutputItem = nullptr;
-                    }
-
-                    for (auto& LootDrop : LootDrops)
-                    {
-                        if (!Collection.OutputItem && AFortInventory::IsPrimaryQuickbar(LootDrop->ItemDefinition))
-                            Collection.OutputItem = LootDrop->ItemDefinition;
-
-                        Collection.OutputItemEntry.Add(*LootDrop, FFortItemEntry::Size());
-                        free(LootDrop);
-                    }
-
-                    if (!Collection.OutputItem)
-                    {
-                        i--;
-                        AttemptsToGetItem++;
-
-                        continue;
-                    }
-
-                    AttemptsToGetItem = 0;
-                }
-
-                CollectorActor->StartingGoalLevel = Rarity;
-            }
-            else
-                CollectorActor->K2_DestroyActor();
-        }
-        Collectors.Free();
-
-        Utils::ExecHook(
-            (UFunction*)FindObject<UFunction>(L"/Game/Athena/Items/Gameplay/VendingMachine/B_Athena_VendingMachine.B_Athena_VendingMachine_C:VendWobble__FinishedFunc"),
-            VendWobble__FinishedFunc, VendWobble__FinishedFuncOG);
+        auto VendFinished = (UFunction*)FindObject<UFunction>(L"/Game/Athena/Items/Gameplay/VendingMachine/B_Athena_VendingMachine.B_Athena_VendingMachine_C:VendWobble__FinishedFunc");
+        if (VendFinished && (void*)VendFinished->ExecFunction != (void*)VendWobble__FinishedFunc)
+            Utils::ExecHook(VendFinished, VendWobble__FinishedFunc, VendWobble__FinishedFuncOG);
     }
 }
 
