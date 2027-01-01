@@ -153,6 +153,10 @@ public:
     DEFINE_PROP(SupplyDropInfoList, TArray<UFortSupplyDropInfo*>);
     DEFINE_PROP(VendingMachineRarityCount, FScalableFloat);
     DEFINE_PROP(VehicleClassDetails, TArray<FVehicleClassDetails>);
+    DEFINE_PROP(GoldenPoiPercents, FScalableFloat);
+    DEFINE_PROP(GoldenPoiPercentOfSelectedAtBusPathEnd, FScalableFloat);
+    DEFINE_PROP(GoldenPoiDistanceAroundBusPathEnd, FScalableFloat);
+    DEFINE_PROP(GoldenPoiDistanceMustBeAwayFromBusPath, FScalableFloat);
     DEFINE_PROP(SafeZoneDefinition, FFortSafeZoneDefinition);
     DEFINE_PROP(SafeZoneDefinitions, TArray<FFortSafeZoneDefinition>);
     DEFINE_PROP(AircraftClass, TSubclassOf<AFortAthenaAircraft>);

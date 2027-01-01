@@ -131,6 +131,10 @@ public:
     static void TickSupplyDropSuppression(bool bForceDiscovery = false);
     static void TickGameplayConfigurationPolicy(float DeltaSeconds);
     static const UFortPlaylistAthena* GetActivePlaylist(AFortGameStateAthena* GameState);
+    // Whether the map info and balance tables of this world are ready to read.
+    static bool IsMatchDataReady(UWorld* World);
+    // A value the way this match sees it: the playlist's table goes before the game's.
+    static float ReadMatchValue(FScalableFloat& Scalable, AFortGameStateAthena* GameState, float Time = 0.f);
     static bool AssignCheatBotIsolatedTeam(AFortGameMode* GameMode,
         AFortPlayerControllerAthena* BotController, AActor* Instigator, uint8& OutTeamIndex);
 

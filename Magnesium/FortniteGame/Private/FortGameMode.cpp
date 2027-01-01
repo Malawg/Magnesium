@@ -2426,14 +2426,24 @@ static bool ReadMatchBalanceRow(const UFortPlaylistAthena* Playlist, AFortGameSt
 
 // FScalableFloat::Evaluate, but with the match's own table in front of the one the value names.
 static float EvaluateForMatch(FScalableFloat& Scalable, const UFortPlaylistAthena* Playlist,
-    AFortGameStateAthena* GameState)
+    AFortGameStateAthena* GameState, float Time = 0.f)
 {
     if (!Scalable.Curve.CurveTable || !Scalable.Curve.RowName.IsValid())
         return Scalable.Value;
 
     float Row = 0.f;
-    ReadMatchBalanceRow(Playlist, GameState, Scalable.Curve.CurveTable, Scalable.Curve.RowName, 0.f, Row);
+    ReadMatchBalanceRow(Playlist, GameState, Scalable.Curve.CurveTable, Scalable.Curve.RowName, Time, Row);
     return Scalable.Value * Row;
+}
+
+bool AFortGameMode::IsMatchDataReady(UWorld* World)
+{
+    return World && MatchDataWorld.Get() == World;
+}
+
+float AFortGameMode::ReadMatchValue(FScalableFloat& Scalable, AFortGameStateAthena* GameState, float Time)
+{
+    return EvaluateForMatch(Scalable, GetActivePlaylist(GameState), GameState, Time);
 }
 
 static bool FillVendingMachine(ABuildingItemCollectorActor* CollectorActor, int Rarity)

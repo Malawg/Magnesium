@@ -4,6 +4,7 @@
 #include "../Public/FortPlayerControllerAthena.h"
 #include "../Public/SeasonMissions.h"
 #include "../Public/BuildingSMActor.h"
+#include "../Public/FortKismetLibrary.h"
 #include "../Public/FortWeapon.h"
 #include "../Public/FortInventory.h"
 #include "../../Engine/Public/NetDriver.h"
@@ -15,6 +16,7 @@
 #include <algorithm>
 #include <bitset>
 #include <memory>
+#include <random>
 #include <unordered_set>
 
 namespace
@@ -645,45 +647,412 @@ namespace
     // The hot spots of this match, which are in gold on the map.
     std::vector<FGameplayTag> GHotSpots;
 
-    // The game marks them in what it tells the players, but nothing on this server picks them.
-    void PickHotSpot()
+    // The world whose hot spots are picked.
+    TWeakObjectPtr<UWorld> GHotSpotsWorld;
+
+    // The map places a spawner for the supply drones at its named places. As soon as the playlist is loaded, each
+    // one asks the game whether it stands in a hot spot, and removes itself if it doesn't. That is long before the
+    // bus route is known, which the hot spots depend on. So the ones that were told no are written down here, and
+    // those in a hot spot are placed again once the hot spots are picked. All the rest, such as how many drones
+    // there are, how high they fly and what they drop, stays with the game's own blueprints and tables.
+    struct FDroneSpawner
     {
-        GHotSpots.clear();
-        auto GameState = (AFortGameStateAthena*)UWorld::GetWorld()->GameState;
-        if (!IsLiveQuestObject(GameState) || !GameState->HasGoldenPoiLocationTags())
+        double X = 0, Y = 0, Z = 0, Yaw = 0;
+        std::vector<std::pair<const char*, std::vector<uint8>>> Settings; // what the map set on this one
+    };
+
+    std::vector<FDroneSpawner> GDroneSpawners;
+    TWeakObjectPtr<UWorld> GDroneSpawnersWorld;
+    bool bDroneSpawnersPlaced = false;
+
+    class AFortPoiManager : public AActor
+    {
+    public:
+        UCLASS_COMMON_MEMBERS(AFortPoiManager);
+
+        DEFINE_PROP(POIsExcludedFromBeginGolden, TArray<FName>);
+    };
+
+    constexpr std::pair<const char*, size_t> DroneSpawnerSettings[] =
+    {
+        { "POISize", 1 }, { "AlwaysSpawn", 1 }, { "HasSpawnLimit", 1 }, { "BonusMaxSpawnAmount", 4 },
+        { "HeightOffset", 4 }, { "DespawnAndRespawnTime", 4 }
+    };
+
+    UClass* FindDroneSpawnerClass()
+    {
+        return (UClass*)FindObject<UClass>(
+            L"/Game/Athena/Items/Consumables/SuperDingo/B_Athena_SuperDingo_Spawner.B_Athena_SuperDingo_Spawner_C");
+    }
+
+    bool IsNamedPlace(const FGameplayTag& Tag)
+    {
+        return std::string(Tag.TagName.ToString().c_str()).starts_with("Athena.Location.POI.");
+    }
+
+    bool IsSameTag(const FGameplayTag& First, const FGameplayTag& Second)
+    {
+        return First.TagName == Second.TagName;
+    }
+
+    bool HasPlace(const std::vector<FGameplayTag>& Places, const FGameplayTag& Place)
+    {
+        return std::any_of(Places.begin(), Places.end(),
+            [&](const FGameplayTag& Tag) { return IsSameTag(Tag, Place); });
+    }
+
+    // The named place that a drone spawner belongs to, which is the closest one. Dusty Depot's stand outside of it.
+    bool GetNearestNamedPlace(double X, double Y, FGameplayTag& OutPlace)
+    {
+        bool bFound = false;
+        double NearestSquared = 0;
+        for (const auto& Spot : GSpots)
         {
-            QuestReporter::Log("Hot spots: this version keeps them somewhere else, so there are none");
+            const double Squared = (Spot.X - X) * (Spot.X - X) + (Spot.Y - Y) * (Spot.Y - Y);
+            if (bFound && Squared >= NearestSquared)
+                continue;
+
+            for (const auto& Place : Spot.Places)
+            {
+                if (!IsNamedPlace(Place.Tag))
+                    continue;
+
+                OutPlace = Place.Tag;
+                NearestSquared = Squared;
+                bFound = true;
+                break;
+            }
+        }
+        return bFound;
+    }
+
+    bool IsInHotSpot(double X, double Y)
+    {
+        FGameplayTag Place{};
+        return GetNearestNamedPlace(X, Y, Place) && HasPlace(GHotSpots, Place);
+    }
+
+    void RememberDroneSpawner(AActor* Spawner)
+    {
+        auto World = UWorld::GetWorld();
+        if (GDroneSpawnersWorld.Get() != World)
+        {
+            GDroneSpawners.clear();
+            GDroneSpawnersWorld = TWeakObjectPtr<UWorld>(World);
+            bDroneSpawnersPlaced = false;
+        }
+
+        const FVector Location = Spawner->K2_GetActorLocation();
+        const FRotator Rotation = Spawner->K2_GetActorRotation();
+        // Some ask twice.
+        if (std::any_of(GDroneSpawners.begin(), GDroneSpawners.end(), [&](const FDroneSpawner& Known)
+            { return std::hypot(Known.X - (double)Location.X, Known.Y - (double)Location.Y) < 1.0; }))
+            return;
+
+        FDroneSpawner Written{ (double)Location.X, (double)Location.Y, (double)Location.Z, (double)Rotation.Yaw };
+        for (const auto& [Name, Size] : DroneSpawnerSettings)
+        {
+            const uint32 Offset = Spawner->GetOffset(Name);
+            if (Offset == (uint32)-1)
+                continue;
+
+            auto Value = (const uint8*)Spawner + Offset;
+            Written.Settings.push_back({ Name, std::vector<uint8>(Value, Value + Size) });
+        }
+        GDroneSpawners.push_back(std::move(Written));
+    }
+
+    void (*IsActorWithinGoldenPOIOG)(UObject*, FFrame&, bool*) = nullptr;
+    void IsActorWithinGoldenPOI(UObject* Context, FFrame& Stack, bool* Ret)
+    {
+        // The spawner asks about itself.
+        UObject* Asking = Stack.Object;
+        IsActorWithinGoldenPOIOG(Context, Stack, Ret);
+
+        if (*Ret || !IsLiveQuestObject(Asking) ||
+            std::string(Asking->Class->Name.ToString().c_str()) != "B_Athena_SuperDingo_Spawner_C")
+            return;
+
+        auto Spawner = (AActor*)Asking;
+        if (GHotSpotsWorld.Get() != UWorld::GetWorld())
+        {
+            // One that always spawns stays whatever the answer is.
+            const uint32 AlwaysSpawn = Spawner->GetOffset("AlwaysSpawn");
+            if (AlwaysSpawn == (uint32)-1 || !GetFromOffset<bool>(Spawner, AlwaysSpawn))
+                RememberDroneSpawner(Spawner);
             return;
         }
+
+        const FVector Location = Spawner->K2_GetActorLocation();
+        *Ret = IsInHotSpot((double)Location.X, (double)Location.Y);
+    }
+
+    void PlaceDroneSpawners(UWorld* World)
+    {
+        if (GDroneSpawnersWorld.Get() != World)
+        {
+            QuestReporter::Log("Drones: no spawner has asked for a hot spot yet");
+            return;
+        }
+        if (bDroneSpawnersPlaced)
+            return;
+        bDroneSpawnersPlaced = true;
+
+        auto SpawnerClass = FindDroneSpawnerClass();
+        int Placed = 0;
+        for (const auto& Written : GDroneSpawners)
+        {
+            if (!SpawnerClass || !IsInHotSpot(Written.X, Written.Y))
+                continue;
+
+            const FVector Location(Written.X, Written.Y, Written.Z);
+            const FRotator Rotation(0, Written.Yaw, 0);
+            auto Spawner = UWorld::SpawnActorUnfinished<AActor>(SpawnerClass, Location, Rotation);
+            if (!Spawner)
+                continue;
+
+            for (const auto& [Name, Value] : Written.Settings)
+            {
+                const uint32 Offset = Spawner->GetOffset(Name);
+                if (Offset != (uint32)-1)
+                    memcpy((uint8*)Spawner + Offset, Value.data(), Value.size());
+            }
+            UWorld::FinishSpawnActor<AActor>(Spawner, Location, Rotation);
+            Placed++;
+        }
+        QuestReporter::Log("Drones: " + std::to_string(Placed) + " of the map's " +
+            std::to_string(GDroneSpawners.size()) + " spawners are in a hot spot");
+    }
+
+    double RandomPercent()
+    {
+        static std::mt19937 Generator{ std::random_device{}() };
+        return std::uniform_real_distribution<double>(0.0, 100.0)(Generator);
+    }
+
+    struct FBusPath
+    {
+        double StartX = 0, StartY = 0, EndX = 0, EndY = 0;
+
+        double DistanceTo(double X, double Y) const
+        {
+            const double PathX = EndX - StartX, PathY = EndY - StartY;
+            const double Along = (std::clamp)(((X - StartX) * PathX + (Y - StartY) * PathY) /
+                (PathX * PathX + PathY * PathY), 0.0, 1.0);
+            return std::hypot(X - StartX - PathX * Along, Y - StartY - PathY * Along);
+        }
+    };
+
+    bool ReadBusPath(AFortGameStateAthena* GameState, FBusPath& Path)
+    {
+        if (!GameState->HasFlightPathMidLine() || !FAircraftFlightInfo::StaticStruct() ||
+            !FAircraftFlightInfo::HasFlightStartLocation() || !FAircraftFlightInfo::HasFlightStartRotation() ||
+            !FAircraftFlightInfo::HasFlightSpeed() || !FAircraftFlightInfo::HasTimeTillFlightEnd())
+            return false;
+
+        const auto& Flight = GameState->FlightPathMidLine;
+        const FVector Start = Flight.FlightStartLocation;
+        const double Radians = (double)Flight.FlightStartRotation.Yaw * 3.14159265358979323846 / 180.0;
+        const double Speed = Flight.FlightSpeed;
+        double Seconds = Flight.TimeTillFlightEnd;
+        // The bus is past the island when it may no longer be jumped from.
+        if (FAircraftFlightInfo::HasTimeTillDropEnd() && Flight.TimeTillDropEnd > 0)
+            Seconds = (std::min)(Seconds, (double)Flight.TimeTillDropEnd);
+
+        Path.StartX = (double)Start.X;
+        Path.StartY = (double)Start.Y;
+        Path.EndX = Path.StartX + std::cos(Radians) * Speed * Seconds;
+        Path.EndY = Path.StartY + std::sin(Radians) * Speed * Seconds;
+        const double Length = std::hypot(Path.EndX - Path.StartX, Path.EndY - Path.StartY);
+        return std::isfinite(Length) && Length > 1.0;
+    }
+
+    // Places that can't be a hot spot for now. The Block is off on this server and its name isn't on the map.
+    constexpr const char* HotSpotBlacklist[] = { "Athena.Location.POI.TheBlock" };
+
+    bool IsBlacklisted(const FGameplayTag& Tag)
+    {
+        const std::string Name = Tag.TagName.ToString().c_str();
+        return std::any_of(std::begin(HotSpotBlacklist), std::end(HotSpotBlacklist),
+            [&](const char* Place) { return Name == Place; });
+    }
+
+    struct FHotSpotCandidate
+    {
+        FGameplayTag Tag{};
+        double X = 0, Y = 0;
+        int Buildings = 0;
+    };
+
+    std::vector<FHotSpotCandidate> GetHotSpotCandidates(UWorld* World)
+    {
+        // With drone spawners on the map, only the places that have some.
+        std::vector<FGameplayTag> DronePlaces;
+        const auto AddDronePlace = [&](double X, double Y)
+            {
+                FGameplayTag Place{};
+                if (GetNearestNamedPlace(X, Y, Place) && !HasPlace(DronePlaces, Place))
+                    DronePlaces.push_back(Place);
+            };
+        if (GDroneSpawnersWorld.Get() == World)
+        {
+            for (const auto& Spawner : GDroneSpawners)
+                AddDronePlace(Spawner.X, Spawner.Y);
+        }
+        if (auto SpawnerClass = FindDroneSpawnerClass())
+        {
+            TArray<AActor*> Waiting{}; // those that haven't asked yet
+            Utils::GetAll(SpawnerClass, Waiting);
+            for (auto& Spawner : Waiting)
+            {
+                const FVector Location = Spawner->K2_GetActorLocation();
+                AddDronePlace((double)Location.X, (double)Location.Y);
+            }
+            Waiting.Free();
+        }
+
+        const auto IsExcluded = [](const FGameplayTag& Tag)
+            {
+                if (!AFortPoiManager::StaticClass())
+                    return false;
+                auto Manager = AFortPoiManager::GetDefaultObj();
+                if (!Manager || !Manager->HasPOIsExcludedFromBeginGolden())
+                    return false;
+
+                auto& Excluded = Manager->POIsExcludedFromBeginGolden;
+                for (int i = 0; i < Excluded.Num(); i++)
+                {
+                    if (Excluded.Get(i, FGameplayTag::Size()) == Tag.TagName)
+                        return true;
+                }
+                return false;
+            };
+
+        std::vector<FHotSpotCandidate> Candidates;
+        for (const auto& Spot : GSpots)
+        {
+            for (const auto& Place : Spot.Places)
+            {
+                if (!IsNamedPlace(Place.Tag) || IsBlacklisted(Place.Tag) || (!DronePlaces.empty() && !HasPlace(DronePlaces, Place.Tag)) ||
+                    IsExcluded(Place.Tag))
+                    continue;
+
+                auto Known = std::find_if(Candidates.begin(), Candidates.end(),
+                    [&](const FHotSpotCandidate& Candidate) { return IsSameTag(Candidate.Tag, Place.Tag); });
+                if (Known == Candidates.end())
+                {
+                    Candidates.push_back({ Place.Tag });
+                    Known = Candidates.end() - 1;
+                }
+                Known->X += Spot.X;
+                Known->Y += Spot.Y;
+                Known->Buildings++;
+            }
+        }
+        for (auto& Candidate : Candidates)
+        {
+            Candidate.X /= Candidate.Buildings;
+            Candidate.Y /= Candidate.Buildings;
+        }
+        return Candidates;
+    }
+
+    // GoldenPoiPercents holds the chance of one hot spot, of two, and so on.
+    int RollHotSpotCount(AFortAthenaMapInfo* MapInfo, AFortGameStateAthena* GameState, int Most)
+    {
+        if (!MapInfo || !MapInfo->HasGoldenPoiPercents())
+            return (std::min)(1, Most);
+
+        const double Roll = RandomPercent();
+        double Total = 0;
+        for (int Count = 1; Count <= Most; Count++)
+        {
+            Total += AFortGameMode::ReadMatchValue(MapInfo->GoldenPoiPercents, GameState, (float)Count);
+            if (Roll < Total)
+                return Count;
+        }
+        return 0;
+    }
+
+    // The game marks them in what it tells the players, but nothing on this server picks them. Waits for the bus
+    // route until the match starts. Returns whether it is done.
+    bool PickHotSpots(UWorld* World, bool bLastChance)
+    {
+        auto GameState = (AFortGameStateAthena*)World->GameState;
+        if (!IsLiveQuestObject(GameState))
+            return false;
+        if (!GameState->HasGoldenPoiLocationTags())
+        {
+            QuestReporter::Log("Hot spots: this version keeps them somewhere else, so there are none");
+            return true;
+        }
+
+        FBusPath Path;
+        const bool bHasPath = ReadBusPath(GameState, Path);
+        if (!bHasPath && !bLastChance)
+            return false;
+
+        // Once more if the map wasn't ready before.
+        if (GSpots.empty())
+            ReadSpots(World);
+        if (GSpots.empty())
+            return true;
 
         auto& Marked = GameState->GoldenPoiLocationTags;
         if (Marked.GameplayTags.Num() == 0)
         {
-            std::vector<FGameplayTag> Places;
-            for (const auto& Spot : GSpots)
-            {
-                for (const auto& Place : Spot.Places)
-                {
-                    const std::string Name = Place.Tag.TagName.ToString().c_str();
-                    const bool bKnown = std::any_of(Places.begin(), Places.end(),
-                        [&](const FGameplayTag& Tag) { return Tag.TagName == Place.Tag.TagName; });
-                    if (!bKnown && Name.starts_with("Athena.Location.POI."))
-                        Places.push_back(Place.Tag);
-                }
-            }
-            if (Places.empty())
-                return;
+            auto MapInfo = GameState->HasMapInfo() ? GameState->MapInfo : nullptr;
+            auto Candidates = GetHotSpotCandidates(World);
+            const int Count = RollHotSpotCount(MapInfo, GameState, (int)Candidates.size());
+            const bool bHasPathRules = bHasPath && MapInfo && MapInfo->HasGoldenPoiPercentOfSelectedAtBusPathEnd() &&
+                MapInfo->HasGoldenPoiDistanceAroundBusPathEnd() &&
+                MapInfo->HasGoldenPoiDistanceMustBeAwayFromBusPath();
 
-            LARGE_INTEGER Now{};
-            QueryPerformanceCounter(&Now);
-            Marked.GameplayTags.Add(Places[(size_t)Now.QuadPart % Places.size()], FGameplayTag::Size());
+            for (int i = 0; i < Count; i++)
+            {
+                // Each one is either close to where the bus route ends or far from the whole route.
+                std::vector<size_t> Fitting;
+                if (bHasPathRules)
+                {
+                    const float Row = (float)Count;
+                    const bool bAtEnd = RandomPercent() < AFortGameMode::ReadMatchValue(
+                        MapInfo->GoldenPoiPercentOfSelectedAtBusPathEnd, GameState, Row);
+                    const double Around = AFortGameMode::ReadMatchValue(
+                        MapInfo->GoldenPoiDistanceAroundBusPathEnd, GameState, Row);
+                    const double Away = AFortGameMode::ReadMatchValue(
+                        MapInfo->GoldenPoiDistanceMustBeAwayFromBusPath, GameState, Row);
+                    for (size_t j = 0; j < Candidates.size(); j++)
+                    {
+                        const auto& Place = Candidates[j];
+                        if (bAtEnd ? std::hypot(Place.X - Path.EndX, Place.Y - Path.EndY) <= Around
+                            : Path.DistanceTo(Place.X, Place.Y) >= Away)
+                            Fitting.push_back(j);
+                    }
+                }
+
+                // On some routes no place fits.
+                if (Fitting.empty())
+                {
+                    for (size_t j = 0; j < Candidates.size(); j++)
+                        Fitting.push_back(j);
+                }
+
+                const size_t Picked = Fitting[(std::min)((size_t)(RandomPercent() / 100.0 * Fitting.size()),
+                    Fitting.size() - 1)];
+                Marked.GameplayTags.Add(Candidates[Picked].Tag, FGameplayTag::Size());
+                Candidates.erase(Candidates.begin() + Picked);
+            }
         }
 
+        GHotSpots.clear();
         for (int i = 0; i < Marked.GameplayTags.Num(); i++)
         {
             GHotSpots.push_back(Marked.GameplayTags.Get(i, FGameplayTag::Size()));
             QuestReporter::Log("Hot spot: " + std::string(GHotSpots.back().TagName.ToString().c_str()));
         }
+        GHotSpotsWorld = TWeakObjectPtr<UWorld>(World);
+        PlaceDroneSpawners(World);
+        return true;
     }
 
     // Tags with memory of their own. A plain copy shares it with the original, which breaks when adding.
@@ -2719,6 +3088,9 @@ void UFortQuestManager::TickProgress(UWorld* World, UNetDriver* Driver)
     if (Status == StartedMatch && GMatchStartMs <= 0)
         GMatchStartMs = Now;
 
+    if (!bPickedHotSpot && (Status == Joinable || Status == StartedMatch) && AFortGameMode::IsMatchDataReady(World))
+        bPickedHotSpot = PickHotSpots(World, Status == StartedMatch);
+
     // The server aims for 30 frames a second, so 33 ms each.
     if (Status == StartedMatch && FrameMs > 60 && SlowFrames < 500)
     {
@@ -2757,11 +3129,6 @@ void UFortQuestManager::TickProgress(UWorld* World, UNetDriver* Driver)
             ReadSpots(World);
         }
 
-        if (!bPickedHotSpot && !GSpots.empty())
-        {
-            bPickedHotSpot = true;
-            PickHotSpot();
-        }
         WatchHorde();
 
         // Again a little later, for parts of the map that weren't loaded yet.
@@ -2801,6 +3168,8 @@ void UFortQuestManager::PostLoadHook()
         : "The game's own challenge events were not found, so only Magnesium's are used");
     Utils::Hook(QueueStatEventAddr, QueueStatEvent);
     HookCustomStatEvent();
+    Utils::ExecHook(UFortKismetLibrary::GetDefaultObj()->GetFunction("IsActorWithinGoldenPOI"),
+        IsActorWithinGoldenPOI, IsActorWithinGoldenPOIOG);
 
     if (!bHasQueueStatEvent)
     {
