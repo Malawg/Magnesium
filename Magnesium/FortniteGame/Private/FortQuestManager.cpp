@@ -888,14 +888,18 @@ namespace
     std::vector<FMapName> ReadMapNames()
     {
         std::vector<FMapName> Names;
-        if (!ABuildingFoundation::StaticClass() || !ABuildingFoundation::HasMapLocationTag())
+        if (!ABuildingFoundation::StaticClass())
             return Names;
 
         TArray<AActor*> Buildings{};
         Utils::GetAll(ABuildingFoundation::StaticClass(), Buildings);
         for (auto& Building : Buildings)
         {
-            FMapName Name{ ((ABuildingFoundation*)Building)->MapLocationTag };
+            auto Foundation = (ABuildingFoundation*)Building;
+            if (!Foundation->HasMapLocationTag())
+                break;
+
+            FMapName Name{ Foundation->MapLocationTag };
             if (!IsNamedPlace(Name.Tag))
                 continue;
 
